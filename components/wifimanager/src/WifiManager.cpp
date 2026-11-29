@@ -56,6 +56,18 @@ constexpr char kPortalPage[] =
 
 httpd_handle_t s_portal = nullptr;
 char s_portalSsid[33] = {};
+bool s_apPortal = false;  // this device wants a portal when the network fails
+bool s_apNetif = false;   // the AP netif exists, so it is made only once
+int s_joinFailures = 0;   // consecutive failed joins since the last address
+bool s_gotIp = false;     // this boot has had an address at least once
+bool s_saved = false;     // a portal save is waiting for its join to settle
+char s_saveSsid[33] = {};
+char s_savePass[65] = {};
+// ESP-IDF retries a few seconds apart, so this is about a minute of a network
+// that is not there rather than one dropped packet. Without it a device whose
+// router was replaced, whose password changed or which was carried out of range
+// retries forever and can only be recovered over a cable.
+constexpr int kPortalAfterFailures = 20;
 
 int hexDigit(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -99,13 +111,16 @@ bool formValue(const char* body, int len, const char* key, char* out, size_t out
 
 esp_err_t portalScan(httpd_req_t* req) {
   wifi_scan_config_t sc = {};
-  char out[1600];
+  // Both of these are too big for the server task's stack (4 KB by default): the
+  // AP records alone are ~1.6 KB. The handler runs on one task at a time.
+  static char out[1600];
+  static wifi_ap_record_t recs[16];
   size_t o = 0;
   o += snprintf(out + o, sizeof out - o, "[");
   uint16_t n = 0;
   if (esp_wifi_scan_start(&sc, true) == ESP_OK && esp_wifi_scan_get_ap_num(&n) == ESP_OK) {
     if (n > 16) n = 16;
-    wifi_ap_record_t recs[16] = {};
+    memset(recs, 0, sizeof recs);
     if (esp_wifi_scan_get_ap_records(&n, recs) == ESP_OK) {
       for (int i = 0; i < n && o < sizeof out - 80; ++i) {
         char name[33];
@@ -153,8 +168,13 @@ void portalDns(void*) {
     vTaskDelete(nullptr);
     return;
   }
+  // Wake up now and then so the task can leave when the portal closes; a task
+  // that sat in recvfrom forever would hold port 53 against the next portal.
+  timeval tv = {};
+  tv.tv_sec = 2;
+  setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
   uint8_t req[512];
-  while (true) {
+  while (s_portal != nullptr) {
     sockaddr_in from = {};
     socklen_t fromLen = sizeof from;
     const int n = recvfrom(sock, req, sizeof req, 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
@@ -181,6 +201,8 @@ void portalDns(void*) {
     o += sizeof answer;
     sendto(sock, out, o, 0, reinterpret_cast<sockaddr*>(&from), fromLen);
   }
+  close(sock);
+  vTaskDelete(nullptr);
 }
 
 // Phones probe these when they join an open network; send them to the form, which
@@ -191,9 +213,11 @@ esp_err_t portalRedirect(httpd_req_t* req) {
   return httpd_resp_send(req, nullptr, 0);
 }
 
-void portalReboot(void*) {
-  vTaskDelay(pdMS_TO_TICKS(4000));
-  esp_restart();
+// Runs off the server task: stopping the portal from inside a handler would tear
+// the server down underneath the request being answered.
+void portalJoinTask(void*) {
+  WiFiManager::joinSavedNetwork();
+  vTaskDelete(nullptr);
 }
 
 esp_err_t portalSave(httpd_req_t* req) {
@@ -208,30 +232,61 @@ esp_err_t portalSave(httpd_req_t* req) {
     return httpd_resp_send(req, "No network name. <a href=/>Try again</a>.", HTTPD_RESP_USE_STRLEN);
   }
   ESP_LOGI(kTag, "portal: joining \"%s\"", ssid);
-  wifi_config_t sta = {};
-  memcpy(sta.sta.ssid, ssid, strlen(ssid));
-  memcpy(sta.sta.password, pass, strlen(pass));
-  ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
+  memcpy(s_saveSsid, ssid, sizeof s_saveSsid);
+  memcpy(s_savePass, pass, sizeof s_savePass);
+  s_saved = true;
   httpd_resp_set_type(req, "text/html");
-  httpd_resp_send(req, "Saved, connecting. You can close this page.", HTTPD_RESP_USE_STRLEN);
-  esp_wifi_disconnect();
-  esp_wifi_connect();
-  // Boot fresh once the join has had a moment: the application's own web server
-  // could not bind port 80 while the portal held it, and a clean start is simpler
-  // than tearing the portal down underneath a running server.
-  xTaskCreate(portalReboot, "portal_reboot", 2048, nullptr, 3, nullptr);
-  return ESP_OK;
+  const esp_err_t sent = httpd_resp_send(req, "Saved, connecting. You can close this page.", HTTPD_RESP_USE_STRLEN);
+  xTaskCreate(portalJoinTask, "portal_join", 3072, nullptr, 3, nullptr);
+  return sent;
 }
 
 }  // namespace
 
 const char* WiFiManager::portalSsid() { return s_portalSsid; }
 
+bool WiFiManager::portalActive() { return s_portal != nullptr; }
+
+// AP config for the setup access point, shared by the boot path and the
+// reconnect fallback. The mode must already be AP or APSTA.
+void WiFiManager::configurePortalAp() {
+  if (!s_apNetif) {
+    esp_netif_create_default_wifi_ap();
+    s_apNetif = true;
+  }
+  wifi_config_t ap = {};
+  memcpy(ap.ap.ssid, kPortalSsid, strlen(kPortalSsid));
+  ap.ap.ssid_len = strlen(kPortalSsid);
+  ap.ap.channel = 6;
+  ap.ap.max_connection = 4;
+  ap.ap.authmode = WIFI_AUTH_OPEN;
+  ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
+  strncpy(s_portalSsid, kPortalSsid, sizeof s_portalSsid - 1);
+}
+
+// Runs off the event task: switching mode from inside the handler restarts the
+// driver underneath it.
+void WiFiManager::portalFallbackTask(void*) {
+  ESP_LOGW("WiFiManager", "portal: %d failed joins, opening \"%s\"", kPortalAfterFailures, kPortalSsid);
+  if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK) {
+    ESP_LOGW("WiFiManager", "portal: could not switch to APSTA");
+    vTaskDelete(nullptr);
+    return;
+  }
+  configurePortalAp();
+  startPortal();
+  // The mode change restarts the station; ask again for the join that was in
+  // progress, so the device keeps trying while the portal waits.
+  esp_wifi_connect();
+  vTaskDelete(nullptr);
+}
+
 void WiFiManager::startPortal() {
   if (s_portal) return;
   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
   cfg.lru_purge_enable = true;
   cfg.max_uri_handlers = 6;
+  cfg.stack_size = 6144;
   if (httpd_start(&s_portal, &cfg) != ESP_OK) {
     ESP_LOGW(TAG, "portal: httpd failed, ESP-Touch only");
     s_portal = nullptr;
@@ -259,6 +314,29 @@ void WiFiManager::stopPortal() {
   // Drop the access point and leave the station to the join in progress.
   esp_wifi_set_mode(WIFI_MODE_STA);
   ESP_LOGI(TAG, "portal: closed");
+}
+
+void WiFiManager::joinSavedNetwork() {
+  // The access point goes first. In APSTA the station is pinned to the AP's
+  // channel, so a network on another channel cannot associate while the portal is
+  // up; closing it also frees port 80 for the application.
+  stopPortal();
+  wifi_config_t sta = {};
+  memcpy(sta.sta.ssid, s_saveSsid, strnlen(s_saveSsid, sizeof s_saveSsid));
+  memcpy(sta.sta.password, s_savePass, strnlen(s_savePass, sizeof s_savePass));
+  ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
+  esp_wifi_disconnect();
+  esp_wifi_connect();
+  // Long enough for the association, DHCP and the driver's own NVS write. A
+  // restart before that write loses the credentials the form just collected, and
+  // the device goes back to the network it was told to leave.
+  vTaskDelay(pdMS_TO_TICKS(8000));
+  if (s_gotIp) {
+    ESP_LOGI(kTag, "portal: joined, staying up");
+    return;
+  }
+  ESP_LOGW(kTag, "portal: no address 8 s after saving, restarting");
+  esp_restart();
 }
 
 WiFiManager::WiFiManager(NvsStorageManager& storageManager,
@@ -301,17 +379,10 @@ WiFiManager::WiFiManager(NvsStorageManager& storageManager,
     wifi_config_t sta = {};
     const bool haveSsid = esp_wifi_get_config(WIFI_IF_STA, &sta) == ESP_OK && sta.sta.ssid[0] != 0;
     const bool portal = ap_portal && !haveSsid;
+    s_apPortal = ap_portal;
     if (portal) {
-        esp_netif_create_default_wifi_ap();
-        wifi_config_t ap = {};
-        memcpy(ap.ap.ssid, kPortalSsid, strlen(kPortalSsid));
-        ap.ap.ssid_len = strlen(kPortalSsid);
-        ap.ap.channel = 6;
-        ap.ap.max_connection = 4;
-        ap.ap.authmode = WIFI_AUTH_OPEN;
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
-        strncpy(s_portalSsid, kPortalSsid, sizeof s_portalSsid - 1);
+        configurePortalAp();
     } else {
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     }
@@ -370,10 +441,18 @@ void WiFiManager::localEventHandler(void* arg, esp_event_base_t event_base, int3
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         esp_wifi_connect();
         xEventGroupClearBits(wifi_event_group, CONNECTED_BIT);
+        if (s_apPortal && s_portal == nullptr && ++s_joinFailures >= kPortalAfterFailures) {
+            s_joinFailures = 0;
+            xTaskCreate(portalFallbackTask, "portal_fallback", 3072, nullptr, 3, nullptr);
+        }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        s_joinFailures = 0;
+        s_gotIp = true;
         xEventGroupSetBits(wifi_event_group, CONNECTED_BIT);
         // Credentials arrived by one route or another; the portal has done its job.
-        stopPortal();
+        // A save has already closed it, and switching mode from this handler while
+        // the driver is mid-join is what lost the settings.
+        if (!s_saved) stopPortal();
     } else if (event_base == SC_EVENT && event_id == SC_EVENT_SCAN_DONE) {
         ESP_LOGI(TAG, "Scan done");
     } else if (event_base == SC_EVENT && event_id == SC_EVENT_FOUND_CHANNEL) {

@@ -33,6 +33,10 @@ public:
 	void configSetHostName(std::string& hostname);
 	// The access point the portal offers, empty unless it is running.
 	static const char* portalSsid();
+	// True while that access point is up, whether from boot or the reconnect fallback.
+	static bool portalActive();
+	// Drops the access point and joins the network the portal form collected.
+	static void joinSavedNetwork();
 private:
     static void localEventHandler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);
     static void smartConfigTask(void* param);
@@ -40,6 +44,11 @@ private:
 	static void setHostname(const char* hostname);
 	static void startPortal();
 	static void stopPortal();
+	// Brings the access point up on a device that already has credentials, after
+	// the stored network has refused a run of joins: otherwise a moved router or
+	// a changed password leaves the device retrying forever with no way back in.
+	static void portalFallbackTask(void* param);
+	static void configurePortalAp();
 
     NvsStorageManager& storageManager; 
     static EventGroupHandle_t wifi_event_group;
