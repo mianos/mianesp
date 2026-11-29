@@ -1,4 +1,9 @@
 #include <cstring>
+
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+#include "esp_http_server.h"
 #include "esp_netif.h"
 #include "esp_system.h"
 
@@ -9,11 +14,258 @@
 EventGroupHandle_t WiFiManager::wifi_event_group;
 const char* WiFiManager::TAG = "WiFiManager";
 
+namespace {
+
+constexpr char kTag[] = "WiFiManager";
+constexpr char kPortalSsid[] = "adsb-setup";
+constexpr char kPortalPage[] =
+    "<!doctype html><meta name=viewport content=\"width=device-width,initial-scale=1\">"
+    "<title>Wi-Fi setup</title>"
+    "<style>body{font-family:system-ui,sans-serif;margin:1.5em;max-width:30em}"
+    "input,select,button{width:100%;font-size:1.1em;padding:.5em;margin:.4em 0;box-sizing:border-box}"
+    "button{font-size:1.1em;padding:.7em}.row{display:flex;gap:.6em;align-items:center}"
+    ".row input{width:auto;margin:0}</style>"
+    "<h2>Wi-Fi setup</h2>"
+    "<form id=f>"
+    "<label>Network<select id=sel><option value=\"\">scanning...</option></select></label>"
+    "<label>or type a name<input id=other placeholder=\"hidden network\" autocapitalize=off autocorrect=off spellcheck=false></label>"
+    "<label>Password<input id=pass type=password autocapitalize=off autocorrect=off spellcheck=false></label>"
+    "<div class=row><input id=show type=checkbox><label for=show>show password</label></div>"
+    "<button>Save and connect</button>"
+    "</form>"
+    "<p id=msg></p>"
+    "<script>"
+    "const sel=document.getElementById('sel'),other=document.getElementById('other'),"
+    "pass=document.getElementById('pass'),show=document.getElementById('show'),msg=document.getElementById('msg');"
+    "show.onchange=()=>{pass.type=show.checked?'text':'password';};"
+    "function scan(){fetch('/scan').then(r=>r.json()).then(list=>{"
+    "sel.innerHTML='<option value=\"\">choose a network</option>';"
+    "list.forEach(a=>{const o=document.createElement('option');o.value=a.s;"
+    "o.textContent=a.s+(a.r?' ('+a.r+' dBm)':'');sel.appendChild(o);});"
+    "if(!list.length)sel.innerHTML='<option value=\"\">none found, type a name</option>';"
+    "}).catch(()=>{sel.innerHTML='<option value=\"\">scan failed, type a name</option>';});}"
+    "scan();"
+    "document.getElementById('f').onsubmit=e=>{e.preventDefault();"
+    "const ssid=(sel.value||other.value||'').trim();"
+    "if(!ssid){msg.textContent='Choose or type a network name.';return;}"
+    "msg.textContent='Saving...';"
+    "fetch('/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},"
+    "body:'ssid='+encodeURIComponent(ssid)+'&pass='+encodeURIComponent(pass.value)})"
+    ".then(r=>r.text()).then(t=>{msg.textContent=t;});};"
+    "</script>";
+
+httpd_handle_t s_portal = nullptr;
+char s_portalSsid[33] = {};
+
+int hexDigit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return 0;
+}
+
+// Reads one url-encoded form field into out; false when it is absent or empty.
+bool formValue(const char* body, int len, const char* key, char* out, size_t outLen) {
+  const size_t keyLen = strlen(key);
+  const char* p = nullptr;
+  for (int i = 0; i + static_cast<int>(keyLen) < len; ++i) {
+    if ((i == 0 || body[i - 1] == '&') && strncmp(body + i, key, keyLen) == 0 && body[i + keyLen] == '=') {
+      p = body + i + keyLen + 1;
+      break;
+    }
+  }
+  if (p == nullptr) return false;
+  const char* end = body + len;
+  for (const char* q = p; q < body + len; ++q) {
+    if (*q == '&') {
+      end = q;
+      break;
+    }
+  }
+  size_t o = 0;
+  for (const char* q = p; q < end && o + 1 < outLen; ++q) {
+    if (*q == '+') {
+      out[o++] = ' ';
+    } else if (*q == '%' && q + 2 < end) {
+      out[o++] = static_cast<char>(hexDigit(q[1]) * 16 + hexDigit(q[2]));
+      q += 2;
+    } else {
+      out[o++] = *q;
+    }
+  }
+  out[o] = 0;
+  return o > 0;
+}
+
+esp_err_t portalScan(httpd_req_t* req) {
+  wifi_scan_config_t sc = {};
+  char out[1600];
+  size_t o = 0;
+  o += snprintf(out + o, sizeof out - o, "[");
+  uint16_t n = 0;
+  if (esp_wifi_scan_start(&sc, true) == ESP_OK && esp_wifi_scan_get_ap_num(&n) == ESP_OK) {
+    if (n > 16) n = 16;
+    wifi_ap_record_t recs[16] = {};
+    if (esp_wifi_scan_get_ap_records(&n, recs) == ESP_OK) {
+      for (int i = 0; i < n && o < sizeof out - 80; ++i) {
+        char name[33];
+        size_t k = 0;
+        for (; k < sizeof name - 1 && recs[i].ssid[k]; ++k) {
+          const char c = static_cast<char>(recs[i].ssid[k]);
+          name[k] = (c == '"' || c == '\\') ? ' ' : c;
+        }
+        name[k] = 0;
+        if (k == 0) continue;
+        o += snprintf(out + o, sizeof out - o, "%s{\"s\":\"%s\",\"r\":%d}", o > 1 ? "," : "", name,
+                      recs[i].rssi);
+      }
+    }
+  }
+  snprintf(out + o, sizeof out - o, "]");
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
+}
+
+esp_err_t portalPage(httpd_req_t* req) {
+  httpd_resp_set_type(req, "text/html");
+  // Phones happily reuse a page they fetched an hour ago; the form has to be the
+  // current one every time it is opened.
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store, must-revalidate");
+  return httpd_resp_send(req, kPortalPage, HTTPD_RESP_USE_STRLEN);
+}
+
+// Answers every name with the access point's own address, which is what makes a
+// phone decide the network needs a sign-in and open the form by itself.
+void portalDns(void*) {
+  const int sock = socket(AF_INET, SOCK_DGRAM, 0);
+  if (sock < 0) {
+    ESP_LOGW(kTag, "portal: no dns socket, the page must be typed in");
+    vTaskDelete(nullptr);
+    return;
+  }
+  sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(53);
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  if (bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof addr) < 0) {
+    ESP_LOGW(kTag, "portal: dns bind failed, the page must be typed in");
+    close(sock);
+    vTaskDelete(nullptr);
+    return;
+  }
+  uint8_t req[512];
+  while (true) {
+    sockaddr_in from = {};
+    socklen_t fromLen = sizeof from;
+    const int n = recvfrom(sock, req, sizeof req, 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
+    if (n < 12) continue;
+    // Walk the question name to find the end of the question section.
+    int q = 12;
+    while (q < n && req[q] != 0) {
+      if ((req[q] & 0xC0) == 0xC0) { q += 1; break; }
+      q += req[q] + 1;
+    }
+    q += 1 + 4;  // NUL, then QTYPE and QCLASS
+    if (q > n || q + 16 > static_cast<int>(sizeof req)) continue;
+    uint8_t out[512];
+    memcpy(out, req, q);
+    out[2] = 0x81;  // response, recursion available
+    out[3] = 0x80;  // no error
+    out[6] = 0; out[7] = 1;  // one answer
+    out[8] = 0; out[9] = 0;
+    out[10] = 0; out[11] = 0;
+    int o = q;
+    const uint8_t answer[] = {0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04,
+                              192, 168, 4, 1};
+    memcpy(out + o, answer, sizeof answer);
+    o += sizeof answer;
+    sendto(sock, out, o, 0, reinterpret_cast<sockaddr*>(&from), fromLen);
+  }
+}
+
+// Phones probe these when they join an open network; send them to the form, which
+// is what makes the portal pop up by itself on most of them.
+esp_err_t portalRedirect(httpd_req_t* req) {
+  httpd_resp_set_status(req, "302 Found");
+  httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
+  return httpd_resp_send(req, nullptr, 0);
+}
+
+void portalReboot(void*) {
+  vTaskDelay(pdMS_TO_TICKS(4000));
+  esp_restart();
+}
+
+esp_err_t portalSave(httpd_req_t* req) {
+  char body[256] = {};
+  const int len = httpd_req_recv(req, body, sizeof body - 1);
+  if (len <= 0) return httpd_resp_send_500(req);
+  char ssid[33] = {};
+  char pass[65] = {};
+  formValue(body, len, "pass", pass, sizeof pass);
+  if (!formValue(body, len, "ssid", ssid, sizeof ssid)) {
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, "No network name. <a href=/>Try again</a>.", HTTPD_RESP_USE_STRLEN);
+  }
+  ESP_LOGI(kTag, "portal: joining \"%s\"", ssid);
+  wifi_config_t sta = {};
+  memcpy(sta.sta.ssid, ssid, strlen(ssid));
+  memcpy(sta.sta.password, pass, strlen(pass));
+  ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
+  httpd_resp_set_type(req, "text/html");
+  httpd_resp_send(req, "Saved, connecting. You can close this page.", HTTPD_RESP_USE_STRLEN);
+  esp_wifi_disconnect();
+  esp_wifi_connect();
+  // Boot fresh once the join has had a moment: the application's own web server
+  // could not bind port 80 while the portal held it, and a clean start is simpler
+  // than tearing the portal down underneath a running server.
+  xTaskCreate(portalReboot, "portal_reboot", 2048, nullptr, 3, nullptr);
+  return ESP_OK;
+}
+
+}  // namespace
+
+const char* WiFiManager::portalSsid() { return s_portalSsid; }
+
+void WiFiManager::startPortal() {
+  if (s_portal) return;
+  httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+  cfg.lru_purge_enable = true;
+  cfg.max_uri_handlers = 6;
+  if (httpd_start(&s_portal, &cfg) != ESP_OK) {
+    ESP_LOGW(TAG, "portal: httpd failed, ESP-Touch only");
+    s_portal = nullptr;
+    return;
+  }
+  const httpd_uri_t page = {.uri = "/", .method = HTTP_GET, .handler = portalPage, .user_ctx = nullptr};
+  const httpd_uri_t save = {.uri = "/save", .method = HTTP_POST, .handler = portalSave, .user_ctx = nullptr};
+  const httpd_uri_t scan = {.uri = "/scan", .method = HTTP_GET, .handler = portalScan, .user_ctx = nullptr};
+  const httpd_uri_t g204 = {.uri = "/generate_204", .method = HTTP_GET, .handler = portalRedirect, .user_ctx = nullptr};
+  const httpd_uri_t apple = {.uri = "/hotspot-detect.html", .method = HTTP_GET, .handler = portalRedirect, .user_ctx = nullptr};
+  httpd_register_uri_handler(s_portal, &page);
+  httpd_register_uri_handler(s_portal, &save);
+  httpd_register_uri_handler(s_portal, &scan);
+  httpd_register_uri_handler(s_portal, &g204);
+  httpd_register_uri_handler(s_portal, &apple);
+  xTaskCreate(portalDns, "portal_dns", 3072, nullptr, 3, nullptr);
+  ESP_LOGI(TAG, "portal: join \"%s\", the sign-in page opens by itself", s_portalSsid);
+}
+
+void WiFiManager::stopPortal() {
+  if (!s_portal) return;
+  httpd_stop(s_portal);
+  s_portal = nullptr;
+  s_portalSsid[0] = 0;
+  // Drop the access point and leave the station to the join in progress.
+  esp_wifi_set_mode(WIFI_MODE_STA);
+  ESP_LOGI(TAG, "portal: closed");
+}
 
 WiFiManager::WiFiManager(NvsStorageManager& storageManager,
                          esp_event_handler_t eventHandler,
                          void* eventHandlerArg,
-                         bool clear_settings) : storageManager(storageManager) {
+                         bool clear_settings,
+                         bool ap_portal) : storageManager(storageManager) {
     if (clear_settings) {
         clear();
     }
@@ -43,11 +295,34 @@ WiFiManager::WiFiManager(NvsStorageManager& storageManager,
         ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, eventHandler, eventHandlerArg));
     }
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    // The portal only makes sense while there are no credentials, and it needs
+    // APSTA from the start: changing mode once the driver is running restarts it
+    // and aborts an ESP-Touch attempt in progress.
+    wifi_config_t sta = {};
+    const bool haveSsid = esp_wifi_get_config(WIFI_IF_STA, &sta) == ESP_OK && sta.sta.ssid[0] != 0;
+    const bool portal = ap_portal && !haveSsid;
+    if (portal) {
+        esp_netif_create_default_wifi_ap();
+        wifi_config_t ap = {};
+        memcpy(ap.ap.ssid, kPortalSsid, strlen(kPortalSsid));
+        ap.ap.ssid_len = strlen(kPortalSsid);
+        ap.ap.channel = 6;
+        ap.ap.max_connection = 4;
+        ap.ap.authmode = WIFI_AUTH_OPEN;
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
+        strncpy(s_portalSsid, kPortalSsid, sizeof s_portalSsid - 1);
+    } else {
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    }
     ESP_ERROR_CHECK(esp_wifi_start());
+    if (portal) {
+        startPortal();
+    }
 }
 
 WiFiManager::~WiFiManager() {
+    stopPortal();
     vEventGroupDelete(wifi_event_group);
     esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &localEventHandler);
     esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, &localEventHandler);
@@ -97,6 +372,8 @@ void WiFiManager::localEventHandler(void* arg, esp_event_base_t event_base, int3
         xEventGroupClearBits(wifi_event_group, CONNECTED_BIT);
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         xEventGroupSetBits(wifi_event_group, CONNECTED_BIT);
+        // Credentials arrived by one route or another; the portal has done its job.
+        stopPortal();
     } else if (event_base == SC_EVENT && event_id == SC_EVENT_SCAN_DONE) {
         ESP_LOGI(TAG, "Scan done");
     } else if (event_base == SC_EVENT && event_id == SC_EVENT_FOUND_CHANNEL) {

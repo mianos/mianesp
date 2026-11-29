@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -10,20 +12,34 @@
 
 #include "NvsStorageManager.h"
 
+// Wi-Fi bring-up with two ways to be told the credentials, on a device that has
+// none yet:
+//
+//   ESP-Touch   the existing SmartConfig flow, always started.
+//   AP portal   an open access point with a small form, started as well when
+//               ap_portal is set; whichever arrives first wins.
+//
+// The portal exists because ESP-Touch is marginal on boards whose display
+// saturates the radio for the second it takes to hand the credentials over.
 class WiFiManager {
 public:
     WiFiManager(NvsStorageManager& storageManager,
 				esp_event_handler_t eventHandler=nullptr,
 				void* eventHandlerArg = nullptr,
-				bool clear_settings=false);
+				bool clear_settings=false,
+				bool ap_portal=false);
     ~WiFiManager();
 	void clear();
 	void configSetHostName(std::string& hostname);
+	// The access point the portal offers, empty unless it is running.
+	static const char* portalSsid();
 private:
     static void localEventHandler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);
     static void smartConfigTask(void* param);
 
 	static void setHostname(const char* hostname);
+	static void startPortal();
+	static void stopPortal();
 
     NvsStorageManager& storageManager; 
     static EventGroupHandle_t wifi_event_group;
