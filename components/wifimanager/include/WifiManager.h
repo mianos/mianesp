@@ -37,13 +37,15 @@ public:
 	static bool portalActive();
 	// Drops the access point and joins the network the portal form collected.
 	static void joinSavedNetwork();
+	// Closes the access point. Not from the Wi-Fi event handler: httpd_stop there
+	// waits on the server task, which is how the device deadlocked.
+	static void stopPortal();
 private:
     static void localEventHandler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);
     static void smartConfigTask(void* param);
 
 	static void setHostname(const char* hostname);
 	static void startPortal();
-	static void stopPortal();
 	// Brings the access point up on a device that already has credentials, after
 	// the stored network has refused a run of joins: otherwise a moved router or
 	// a changed password leaves the device retrying forever with no way back in.

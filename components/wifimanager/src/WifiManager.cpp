@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstring>
 
 #include <netinet/in.h>
@@ -61,8 +62,16 @@ bool s_apNetif = false;   // the AP netif exists, so it is made only once
 int s_joinFailures = 0;   // consecutive failed joins since the last address
 bool s_gotIp = false;     // this boot has had an address at least once
 bool s_saved = false;     // a portal save is waiting for its join to settle
+bool s_closing = false;   // a close is already queued
 char s_saveSsid[33] = {};
 char s_savePass[65] = {};
+// The network the portal collected, kept by the component itself. The driver's
+// own copy is written when the station config changes, but a config set while the
+// radio is switched to APSTA at runtime does not reliably reach flash, so the
+// device came back on the old network after every reboot.
+NvsStorageManager* s_storage = nullptr;
+constexpr char kSsidKey[] = "wifi_ssid";
+constexpr char kPassKey[] = "wifi_pass";
 // ESP-IDF retries a few seconds apart, so this is about a minute of a network
 // that is not there rather than one dropped packet. Without it a device whose
 // router was replaced, whose password changed or which was carried out of range
@@ -220,6 +229,14 @@ void portalJoinTask(void*) {
   vTaskDelete(nullptr);
 }
 
+// Closing the portal from the Wi-Fi event handler deadlocks: httpd_stop waits for
+// the server task, and the server task is already waiting on the event.
+void portalCloseTask(void*) {
+  vTaskDelay(pdMS_TO_TICKS(100));
+  WiFiManager::stopPortal();
+  vTaskDelete(nullptr);
+}
+
 esp_err_t portalSave(httpd_req_t* req) {
   char body[256] = {};
   const int len = httpd_req_recv(req, body, sizeof body - 1);
@@ -235,6 +252,10 @@ esp_err_t portalSave(httpd_req_t* req) {
   memcpy(s_saveSsid, ssid, sizeof s_saveSsid);
   memcpy(s_savePass, pass, sizeof s_savePass);
   s_saved = true;
+  if (s_storage != nullptr) {
+    s_storage->store(kSsidKey, std::string(s_saveSsid));
+    s_storage->store(kPassKey, std::string(s_savePass));
+  }
   httpd_resp_set_type(req, "text/html");
   const esp_err_t sent = httpd_resp_send(req, "Saved, connecting. You can close this page.", HTTPD_RESP_USE_STRLEN);
   xTaskCreate(portalJoinTask, "portal_join", 3072, nullptr, 3, nullptr);
@@ -307,6 +328,7 @@ void WiFiManager::startPortal() {
 }
 
 void WiFiManager::stopPortal() {
+  s_closing = false;
   if (!s_portal) return;
   httpd_stop(s_portal);
   s_portal = nullptr;
@@ -324,6 +346,14 @@ void WiFiManager::joinSavedNetwork() {
   wifi_config_t sta = {};
   memcpy(sta.sta.ssid, s_saveSsid, strnlen(s_saveSsid, sizeof s_saveSsid));
   memcpy(sta.sta.password, s_savePass, strnlen(s_savePass, sizeof s_savePass));
+  // A zeroed config asks for no protection threshold and no protected management
+  // frames. An access point running WPA2/WPA3 mixed then completes association
+  // and drops the four-way handshake, which reads as a wrong password on a
+  // network whose password is right. These are the values IDF's own connect
+  // example uses.
+  sta.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+  sta.sta.pmf_cfg.capable = true;
+  sta.sta.pmf_cfg.required = false;
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
   esp_wifi_disconnect();
   esp_wifi_connect();
@@ -365,19 +395,17 @@ WiFiManager::WiFiManager(NvsStorageManager& storageManager,
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
-    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &localEventHandler, this));
-    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &localEventHandler, this));
-    ESP_ERROR_CHECK(esp_event_handler_register(SC_EVENT, ESP_EVENT_ANY_ID, &localEventHandler, this));
-
-    if (eventHandler != nullptr) {
-        ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, eventHandler, eventHandlerArg));
-    }
+    s_storage = &storageManager;
+    std::string storedSsid, storedPass;
+    const bool haveOwn = storageManager.retrieve(kSsidKey, storedSsid) && !storedSsid.empty() &&
+                         storageManager.retrieve(kPassKey, storedPass);
 
     // The portal only makes sense while there are no credentials, and it needs
     // APSTA from the start: changing mode once the driver is running restarts it
     // and aborts an ESP-Touch attempt in progress.
     wifi_config_t sta = {};
-    const bool haveSsid = esp_wifi_get_config(WIFI_IF_STA, &sta) == ESP_OK && sta.sta.ssid[0] != 0;
+    const bool haveSsid = haveOwn ||
+        (esp_wifi_get_config(WIFI_IF_STA, &sta) == ESP_OK && sta.sta.ssid[0] != 0);
     const bool portal = ap_portal && !haveSsid;
     s_apPortal = ap_portal;
     if (portal) {
@@ -385,6 +413,23 @@ WiFiManager::WiFiManager(NvsStorageManager& storageManager,
         configurePortalAp();
     } else {
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    }
+
+    // After the mode: the driver rejects a station config while it is still in
+    // WIFI_MODE_NULL, and an ESP_ERROR_CHECK there is a boot loop with a blinking
+    // panel rather than a diagnostic.
+    if (haveOwn) {
+        wifi_config_t own = {};
+        memcpy(own.sta.ssid, storedSsid.data(), std::min(storedSsid.size(), sizeof own.sta.ssid));
+        memcpy(own.sta.password, storedPass.data(), std::min(storedPass.size(), sizeof own.sta.password));
+        own.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+        own.sta.pmf_cfg.capable = true;
+        const esp_err_t applied = esp_wifi_set_config(WIFI_IF_STA, &own);
+        if (applied == ESP_OK) {
+            ESP_LOGI(TAG, "credentials from NVS: \"%s\"", storedSsid.c_str());
+        } else {
+            ESP_LOGW(TAG, "stored credentials not applied: %s", esp_err_to_name(applied));
+        }
     }
     ESP_ERROR_CHECK(esp_wifi_start());
     if (portal) {
@@ -428,6 +473,10 @@ void WiFiManager::localEventHandler(void* arg, esp_event_base_t event_base, int3
             xTaskCreate(smartConfigTask, "smartConfigTask", 4096, NULL, 3, NULL);
         } else {
             ESP_LOGI(TAG, "Already provisioned");
+            wifi_config_t stored = {};
+            if (esp_wifi_get_config(WIFI_IF_STA, &stored) == ESP_OK) {
+                ESP_LOGI(TAG, "stored network: \"%s\"", reinterpret_cast<char*>(stored.sta.ssid));
+            }
 
             // Use instance to access loadHostname
             std::string savedHostname;
@@ -452,7 +501,10 @@ void WiFiManager::localEventHandler(void* arg, esp_event_base_t event_base, int3
         // Credentials arrived by one route or another; the portal has done its job.
         // A save has already closed it, and switching mode from this handler while
         // the driver is mid-join is what lost the settings.
-        if (!s_saved) stopPortal();
+        if (!s_saved && s_portal && !s_closing) {
+            s_closing = true;
+            xTaskCreate(portalCloseTask, "portal_close", 3072, nullptr, 3, nullptr);
+        }
     } else if (event_base == SC_EVENT && event_id == SC_EVENT_SCAN_DONE) {
         ESP_LOGI(TAG, "Scan done");
     } else if (event_base == SC_EVENT && event_id == SC_EVENT_FOUND_CHANNEL) {
@@ -532,6 +584,10 @@ void WiFiManager::smartConfigTask(void* param) {
 }
 
 void WiFiManager::clear() {
+	if (s_storage != nullptr) {
+		s_storage->store(kSsidKey, std::string());
+		s_storage->store(kPassKey, std::string());
+	}
 	network_prov_mgr_reset_wifi_provisioning();
 	ESP_LOGI(TAG, "WiFi credentials cleared.");
 	esp_restart();
