@@ -12,6 +12,17 @@
 
 #include "WifiManager.h"
 
+// Optional: lets the application put the hardware in a state where a reset boots
+// it, rather than leaving a board that straps its boot pin to a display line in
+// the ROM loader.
+extern "C" void adsb_prepare_reboot(void) __attribute__((weak));
+
+namespace {
+inline void prepareReboot() {
+  if (adsb_prepare_reboot != nullptr) adsb_prepare_reboot();
+}
+}  // namespace
+
 EventGroupHandle_t WiFiManager::wifi_event_group;
 const char* WiFiManager::TAG = "WiFiManager";
 
@@ -366,6 +377,7 @@ void WiFiManager::joinSavedNetwork() {
     return;
   }
   ESP_LOGW(kTag, "portal: no address 8 s after saving, restarting");
+  prepareReboot();
   esp_restart();
 }
 
@@ -590,6 +602,7 @@ void WiFiManager::clear() {
 	}
 	network_prov_mgr_reset_wifi_provisioning();
 	ESP_LOGI(TAG, "WiFi credentials cleared.");
+	prepareReboot();
 	esp_restart();
 }
 
