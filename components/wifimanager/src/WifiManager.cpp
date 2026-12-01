@@ -480,11 +480,19 @@ void WiFiManager::localEventHandler(void* arg, esp_event_base_t event_base, int3
         ESP_LOGI(TAG, "INTO WIFI START EVENT");
         bool provisioned = false;
         ESP_ERROR_CHECK(network_prov_mgr_is_wifi_provisioned(&provisioned));
-        if (!provisioned) {
+        // One provisioning mechanism at a time. A board that boots into the
+        // portal already has its access point up, and the ESP-Touch sniffer
+        // competes for the radio and dies on the mode change the portal makes
+        // when its form is saved. Stored credentials need neither: the flag above
+        // is only ever read and reset, so it does not mean what its name says.
+        wifi_config_t sta_cfg = {};
+        const bool haveCreds = esp_wifi_get_config(WIFI_IF_STA, &sta_cfg) == ESP_OK &&
+                               sta_cfg.sta.ssid[0] != 0;
+        if (!provisioned && !haveCreds && !portalActive()) {
             ESP_LOGI(TAG, "Not provisioned");
             xTaskCreate(smartConfigTask, "smartConfigTask", 4096, NULL, 3, NULL);
         } else {
-            ESP_LOGI(TAG, "Already provisioned");
+            ESP_LOGI(TAG, "%s", portalActive() ? "Portal up: ESP-Touch left off" : "Already provisioned");
             wifi_config_t stored = {};
             if (esp_wifi_get_config(WIFI_IF_STA, &stored) == ESP_OK) {
                 ESP_LOGI(TAG, "stored network: \"%s\"", reinterpret_cast<char*>(stored.sta.ssid));
