@@ -15,9 +15,11 @@
 // Wi-Fi bring-up with two ways to be told the credentials, on a device that has
 // none yet:
 //
-//   ESP-Touch   the existing SmartConfig flow, always started.
-//   AP portal   an open access point with a small form, started as well when
-//               ap_portal is set; whichever arrives first wins.
+//   ESP-Touch   the existing SmartConfig flow, started when the board does not
+//               use a portal, has no stored network and no provisioning record.
+//   AP portal   an open access point with a small form, opened instead when
+//               ap_portal is set. The two never run together: one radio, and the
+//               portal's switch back to STA mode would abort a sniffer mid-attempt.
 //
 // The portal exists because ESP-Touch is marginal on boards whose display
 // saturates the radio for the second it takes to hand the credentials over.
