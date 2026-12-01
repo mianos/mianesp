@@ -407,6 +407,17 @@ WiFiManager::WiFiManager(NvsStorageManager& storageManager,
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
+    // Registered here, before esp_wifi_start() below: STA_START fires from that
+    // call, and the branch that starts ESP-Touch hangs off it. The reshaping for
+    // the portal dropped these three lines, which quietly made the whole
+    // ESP-Touch path dead code on this branch.
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &localEventHandler, this));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &localEventHandler, this));
+    ESP_ERROR_CHECK(esp_event_handler_register(SC_EVENT, ESP_EVENT_ANY_ID, &localEventHandler, this));
+    if (eventHandler != nullptr) {
+        ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ANY_ID, eventHandler, eventHandlerArg));
+    }
+
     s_storage = &storageManager;
     std::string storedSsid, storedPass;
     const bool haveOwn = storageManager.retrieve(kSsidKey, storedSsid) && !storedSsid.empty() &&
