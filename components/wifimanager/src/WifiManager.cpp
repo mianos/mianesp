@@ -415,7 +415,7 @@ WiFiManager::WiFiManager(NvsStorageManager& storageManager,
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &localEventHandler, this));
     ESP_ERROR_CHECK(esp_event_handler_register(SC_EVENT, ESP_EVENT_ANY_ID, &localEventHandler, this));
     if (eventHandler != nullptr) {
-        ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ANY_ID, eventHandler, eventHandlerArg));
+        ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, eventHandler, eventHandlerArg));
     }
 
     s_storage = &storageManager;
