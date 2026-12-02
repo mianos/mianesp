@@ -29,7 +29,11 @@ public:
 				esp_event_handler_t eventHandler=nullptr,
 				void* eventHandlerArg = nullptr,
 				bool clear_settings=false,
-				bool ap_portal=false);
+				bool ap_portal=false,
+				// The access point's name, or nullptr for the built-in one. It is
+				// per product: a clock's portal must not appear on a phone as the
+				// monitor's, and vice versa.
+				const char* portal_ssid=nullptr);
     ~WiFiManager();
 	void clear();
 	void configSetHostName(std::string& hostname);

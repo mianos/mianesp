@@ -68,6 +68,7 @@ constexpr char kPortalPage[] =
 
 httpd_handle_t s_portal = nullptr;
 char s_portalSsid[33] = {};
+char s_apSsid[33] = {};    // the name the application asked for; empty is the default
 bool s_apPortal = false;  // this device wants a portal when the network fails
 bool s_apNetif = false;   // the AP netif exists, so it is made only once
 int s_joinFailures = 0;   // consecutive failed joins since the last address
@@ -275,6 +276,12 @@ esp_err_t portalSave(httpd_req_t* req) {
 
 }  // namespace
 
+namespace {
+// The name the access point offers: what the application asked for, else the
+// built-in one, which is the name a printed card can rely on.
+const char* portalName() { return s_apSsid[0] != 0 ? s_apSsid : kPortalSsid; }
+}  // namespace
+
 const char* WiFiManager::portalSsid() { return s_portalSsid; }
 
 bool WiFiManager::portalActive() { return s_portal != nullptr; }
@@ -287,19 +294,20 @@ void WiFiManager::configurePortalAp() {
     s_apNetif = true;
   }
   wifi_config_t ap = {};
-  memcpy(ap.ap.ssid, kPortalSsid, strlen(kPortalSsid));
-  ap.ap.ssid_len = strlen(kPortalSsid);
+  const char* name = portalName();
+  memcpy(ap.ap.ssid, name, strlen(name));
+  ap.ap.ssid_len = strlen(name);
   ap.ap.channel = 6;
   ap.ap.max_connection = 4;
   ap.ap.authmode = WIFI_AUTH_OPEN;
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
-  strncpy(s_portalSsid, kPortalSsid, sizeof s_portalSsid - 1);
+  strncpy(s_portalSsid, name, sizeof s_portalSsid - 1);
 }
 
 // Runs off the event task: switching mode from inside the handler restarts the
 // driver underneath it.
 void WiFiManager::portalFallbackTask(void*) {
-  ESP_LOGW("WiFiManager", "portal: %d failed joins, opening \"%s\"", kPortalAfterFailures, kPortalSsid);
+  ESP_LOGW("WiFiManager", "portal: %d failed joins, opening \"%s\"", kPortalAfterFailures, portalName());
   if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK) {
     ESP_LOGW("WiFiManager", "portal: could not switch to APSTA");
     vTaskDelete(nullptr);
@@ -385,7 +393,17 @@ WiFiManager::WiFiManager(NvsStorageManager& storageManager,
                          esp_event_handler_t eventHandler,
                          void* eventHandlerArg,
                          bool clear_settings,
-                         bool ap_portal) : storageManager(storageManager) {
+                         bool ap_portal,
+                         const char* portal_ssid) : storageManager(storageManager) {
+    // Recorded before the constructor reaches startPortal(): on a device with no
+    // credentials the access point is configured inside this call.
+    if (portal_ssid != nullptr && portal_ssid[0] != 0) {
+        if (strlen(portal_ssid) > sizeof s_apSsid - 1) {
+            ESP_LOGW(TAG, "portal name is longer than %d bytes, truncated",
+                     static_cast<int>(sizeof s_apSsid - 1));
+        }
+        strncpy(s_apSsid, portal_ssid, sizeof s_apSsid - 1);
+    }
     if (clear_settings) {
         clear();
     }
