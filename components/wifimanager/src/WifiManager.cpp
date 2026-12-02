@@ -301,7 +301,12 @@ void WiFiManager::configurePortalAp() {
   ap.ap.max_connection = 4;
   ap.ap.authmode = WIFI_AUTH_OPEN;
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
-  strncpy(s_portalSsid, name, sizeof s_portalSsid - 1);
+  // memcpy and an explicit terminator: strncpy into a 33-byte buffer whose
+  // source can also be 32 bytes is the one copy GCC cannot prove terminated,
+  // and this project builds with -Werror.
+  const size_t nameLen = std::min(strlen(name), sizeof s_portalSsid - 1);
+  memcpy(s_portalSsid, name, nameLen);
+  s_portalSsid[nameLen] = 0;
 }
 
 // Runs off the event task: switching mode from inside the handler restarts the
@@ -402,7 +407,9 @@ WiFiManager::WiFiManager(NvsStorageManager& storageManager,
             ESP_LOGW(TAG, "portal name is longer than %d bytes, truncated",
                      static_cast<int>(sizeof s_apSsid - 1));
         }
-        strncpy(s_apSsid, portal_ssid, sizeof s_apSsid - 1);
+        const size_t keep = std::min(strlen(portal_ssid), sizeof s_apSsid - 1);
+        memcpy(s_apSsid, portal_ssid, keep);
+        s_apSsid[keep] = 0;
     }
     if (clear_settings) {
         clear();
