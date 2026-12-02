@@ -517,11 +517,16 @@ void WiFiManager::localEventHandler(void* arg, esp_event_base_t event_base, int3
         wifi_config_t sta_cfg = {};
         const bool haveCreds = esp_wifi_get_config(WIFI_IF_STA, &sta_cfg) == ESP_OK &&
                                sta_cfg.sta.ssid[0] != 0;
-        if (!provisioned && !haveCreds && !portalActive()) {
+        // s_apPortal, not portalActive(): the access point is opened after
+        // esp_wifi_start() returns, and this handler can run before that call
+        // has come back - the event task outranks app_main. On a board that
+        // chose the portal, that race is the sniffer starting anyway.
+        if (!s_apPortal && !provisioned && !haveCreds && !portalActive()) {
             ESP_LOGI(TAG, "Not provisioned");
             xTaskCreate(smartConfigTask, "smartConfigTask", 4096, NULL, 3, NULL);
         } else {
-            ESP_LOGI(TAG, "%s", portalActive() ? "Portal up: ESP-Touch left off" : "Already provisioned");
+            ESP_LOGI(TAG, "%s",
+                     s_apPortal ? "Portal device: ESP-Touch left off" : "Already provisioned");
             wifi_config_t stored = {};
             if (esp_wifi_get_config(WIFI_IF_STA, &stored) == ESP_OK) {
                 ESP_LOGI(TAG, "stored network: \"%s\"", reinterpret_cast<char*>(stored.sta.ssid));
