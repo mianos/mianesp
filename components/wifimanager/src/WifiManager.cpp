@@ -645,6 +645,11 @@ void WiFiManager::clear() {
 		s_storage->store(kSsidKey, std::string());
 		s_storage->store(kPassKey, std::string());
 	}
+	// The driver keeps its own copy of the station config in nvs.net80211, and
+	// resetting the provisioning record does not touch it: without this the board
+	// reboots still holding the old network and rejoins it, so "clear Wi-Fi"
+	// clears nothing and the portal never appears.
+	esp_wifi_restore();
 	network_prov_mgr_reset_wifi_provisioning();
 	ESP_LOGI(TAG, "WiFi credentials cleared.");
 	prepareReboot();
