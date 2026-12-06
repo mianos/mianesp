@@ -25,6 +25,13 @@
 // saturates the radio for the second it takes to hand the credentials over.
 class WiFiManager {
 public:
+    // Called immediately before a restart. A board that straps its boot pin to
+    // something else (a display line, a relay) needs the hardware put in a state
+    // where the reset boots normally; the component has no business knowing
+    // which board that is.
+    using RebootHook = void (*)();
+    static void setPrepareReboot(RebootHook hook);
+
     WiFiManager(NvsStorageManager& storageManager,
 				esp_event_handler_t eventHandler=nullptr,
 				void* eventHandlerArg = nullptr,
@@ -51,6 +58,7 @@ private:
     static void smartConfigTask(void* param);
 
 	static void setHostname(const char* hostname);
+	static void prepareReboot();
 	static void startPortal();
 	// Brings the access point up on a device that already has credentials, after
 	// the stored network has refused a run of joins: otherwise a moved router or
@@ -63,6 +71,7 @@ private:
     static constexpr int CONNECTED_BIT = BIT0;
     static constexpr int ESPTOUCH_DONE_BIT = BIT1;
     static const char* TAG;
+	static RebootHook rebootHook_;
 	bool saveHostname(const std::string& hostname);
 	bool loadHostname(std::string& hostname);
 };

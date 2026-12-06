@@ -12,24 +12,20 @@
 
 #include "WifiManager.h"
 
-// Optional: lets the application put the hardware in a state where a reset boots
-// it, rather than leaving a board that straps its boot pin to a display line in
-// the ROM loader.
-extern "C" void adsb_prepare_reboot(void) __attribute__((weak));
-
-namespace {
-inline void prepareReboot() {
-  if (adsb_prepare_reboot != nullptr) adsb_prepare_reboot();
-}
-}  // namespace
-
 EventGroupHandle_t WiFiManager::wifi_event_group;
 const char* WiFiManager::TAG = "WiFiManager";
+WiFiManager::RebootHook WiFiManager::rebootHook_ = nullptr;
+
+void WiFiManager::setPrepareReboot(RebootHook hook) { rebootHook_ = hook; }
+
+void WiFiManager::prepareReboot() {
+  if (rebootHook_ != nullptr) rebootHook_();
+}
 
 namespace {
 
 constexpr char kTag[] = "WiFiManager";
-constexpr char kPortalSsid[] = "adsb-setup";
+constexpr char kDefaultPortalSsid[] = "wifi-setup";
 constexpr char kPortalPage[] =
     "<!doctype html><meta name=viewport content=\"width=device-width,initial-scale=1\">"
     "<title>Wi-Fi setup</title>"
@@ -279,7 +275,7 @@ esp_err_t portalSave(httpd_req_t* req) {
 namespace {
 // The name the access point offers: what the application asked for, else the
 // built-in one, which is the name a printed card can rely on.
-const char* portalName() { return s_apSsid[0] != 0 ? s_apSsid : kPortalSsid; }
+const char* portalName() { return s_apSsid[0] != 0 ? s_apSsid : kDefaultPortalSsid; }
 }  // namespace
 
 const char* WiFiManager::portalSsid() { return s_portalSsid; }
