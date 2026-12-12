@@ -6,6 +6,7 @@
 
 #include "esp_log.h"
 #include "esp_http_client.h"
+#include "esp_timer.h"
 #include "mp3dec.h"   // Helix fixed-point MP3 decoder (chmorgan/esp-libhelix-mp3)
 
 static const char* TAG = "audio";
@@ -131,25 +132,54 @@ void AudioPlayer::taskTrampoline(void* arg) {
     static_cast<AudioPlayer*>(arg)->run();
 }
 
-// Shared between playOne (decoder side) and the per-clip reader task. Lives on
-// playOne's stack; playOne joins the reader (reader_exited_) before returning.
-struct AudioPlayer::ReaderCtx {
-    esp_http_client_handle_t http;
-    StreamBufferHandle_t     sbuf;
-    SemaphoreHandle_t        exited;
-    std::atomic<bool>        abort{false};
-    std::atomic<bool>        done{false};
-};
-
-// Streams the HTTP body into the jitter buffer until EOF, error, or abort.
-// The decoder paces it: xStreamBufferSend blocks (bounded) when the buffer is
-// full, so at most stream_buf_size of the clip is held in RAM at once.
+// Owns the whole network side of a clip: init, the name lookup, the connect and
+// the read loop. getaddrinfo has no timeout of its own -- against a dead
+// resolver lwIP retries for tens of seconds -- so none of it is allowed on the
+// task that feeds I2S.
+//
+// Streams the HTTP body into the jitter buffer until EOF, error, or abort. The
+// decoder paces it: xStreamBufferSend blocks (bounded) when the buffer is full,
+// so at most stream_buf_size of the clip is held in RAM at once.
 void AudioPlayer::readerTask(void* arg) {
     auto* c = static_cast<ReaderCtx*>(arg);
+
+    esp_http_client_config_t hcfg = {};
+    hcfg.url         = c->url;
+    hcfg.timeout_ms  = c->timeout_ms;
+    hcfg.buffer_size = kHttpChunk;
+    esp_http_client_handle_t http = esp_http_client_init(&hcfg);
+    if (http == nullptr) {
+        ESP_LOGE(TAG, "http init failed: %s", c->url);
+        c->done.store(true);
+        xSemaphoreGive(c->exited);
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    if (c->body_len > 0) {
+        esp_http_client_set_method(http, HTTP_METHOD_POST);
+        esp_http_client_set_header(http, "Content-Type", "application/json");
+    }
+
+    bool opened = esp_http_client_open(http, c->body_len) == ESP_OK;
+    if (opened && c->body_len > 0) {
+        opened = esp_http_client_write(http, c->post_body, c->body_len) == c->body_len;
+    }
+    if (opened) {
+        esp_http_client_fetch_headers(http);
+        const int status = esp_http_client_get_status_code(http);
+        if (status != 200) {
+            ESP_LOGE(TAG, "http status %d: %s", status, c->url);
+            opened = false;
+        }
+    } else if (!c->abort.load()) {
+        ESP_LOGE(TAG, "http open failed: %s", c->url);
+    }
+
     uint8_t chunk[kHttpChunk];
-    while (!c->abort.load()) {
-        int n = esp_http_client_read(c->http, (char*)chunk, sizeof(chunk));
-        if (n < 0) { ESP_LOGE(TAG, "http read error"); break; }
+    while (opened && !c->abort.load()) {
+        int n = esp_http_client_read(http, (char*)chunk, sizeof(chunk));
+        if (n < 0) { ESP_LOGE(TAG, "http read error: %s", c->url); break; }
         if (n == 0) break;  // EOF
         int off = 0;
         while (off < n && !c->abort.load()) {
@@ -157,6 +187,9 @@ void AudioPlayer::readerTask(void* arg) {
                                           pdMS_TO_TICKS(100));
         }
     }
+
+    esp_http_client_close(http);
+    esp_http_client_cleanup(http);
     c->done.store(true);
     xSemaphoreGive(c->exited);
     vTaskDelete(nullptr);
@@ -182,65 +215,62 @@ void AudioPlayer::playOne(const PlayRequest& req) {
     }
     starving_ = false;
 
+    // A clip abandoned earlier may still be finishing its fetch, and its reader
+    // is writing into the same stream buffer. Wait for it before resetting.
+    if (reader_busy_) {
+        if (xSemaphoreTake(reader_exited_, pdMS_TO_TICKS(cfg_.reader_join_ms)) == pdTRUE) {
+            reader_busy_ = false;
+        } else {
+            dropped_.fetch_add(1);
+            ESP_LOGW(TAG, "previous fetch still running, dropping: %s", req.url);
+            return;
+        }
+    }
+
     const int vol = (req.volume < 0) ? default_volume_.load() : req.volume;
     const int32_t vol_q15 = (int32_t)vol * 32768 / 100;
     const int body_len = (int)std::strlen(req.post_body);
 
     ESP_LOGI(TAG, "play (vol %d, %s): %s", vol, body_len ? "POST" : "GET", req.url);
 
-    // --- open HTTP stream ---
-    esp_http_client_config_t hcfg = {};
-    hcfg.url        = req.url;
-    hcfg.timeout_ms = cfg_.http_timeout_ms;
-    hcfg.buffer_size = kHttpChunk;
-    esp_http_client_handle_t http = esp_http_client_init(&hcfg);
-    if (!http) { ESP_LOGE(TAG, "http init failed"); return; }
-
     bool ok = false;
     bool reader_started = false;
-    HMP3Decoder dec = nullptr;
-    ReaderCtx rctx;
+    HMP3Decoder dec = MP3InitDecoder();
+    if (!dec) { ESP_LOGE(TAG, "MP3InitDecoder failed"); return; }
 
-    if (body_len > 0) {
-        esp_http_client_set_method(http, HTTP_METHOD_POST);
-        esp_http_client_set_header(http, "Content-Type", "application/json");
-    }
-    if (esp_http_client_open(http, body_len) != ESP_OK) {
-        ESP_LOGE(TAG, "http open failed: %s", req.url);
-        goto cleanup;
-    }
-    if (body_len > 0 &&
-        esp_http_client_write(http, req.post_body, body_len) != body_len) {
-        ESP_LOGE(TAG, "http body write failed: %s", req.url);
-        goto cleanup;
-    }
-    esp_http_client_fetch_headers(http);
-    {
-        int status = esp_http_client_get_status_code(http);
-        if (status != 200) { ESP_LOGE(TAG, "http status %d", status); goto cleanup; }
-    }
-
-    dec = MP3InitDecoder();
-    if (!dec) { ESP_LOGE(TAG, "MP3InitDecoder failed"); goto cleanup; }
-
-    // Hand the connection to the reader task; from here the decoder consumes
-    // only from sbuf_ and touches http again only after joining the reader.
+    // The reader does the whole network side, so a stalled name lookup stalls a
+    // fetch instead of the player.
     xStreamBufferReset(sbuf_);
-    rctx.http   = http;
-    rctx.sbuf   = sbuf_;
-    rctx.exited = reader_exited_;
-    if (xTaskCreate(readerTask, "audio_rd", 4096, &rctx, cfg_.task_priority, nullptr) != pdPASS) {
+    ReaderCtx& c = rctx_;
+    std::strncpy(c.url, req.url, sizeof c.url - 1);
+    c.url[sizeof c.url - 1] = 0;
+    std::strncpy(c.post_body, req.post_body, sizeof c.post_body - 1);
+    c.post_body[sizeof c.post_body - 1] = 0;
+    c.body_len   = body_len;
+    c.timeout_ms = cfg_.http_timeout_ms;
+    c.sbuf       = sbuf_;
+    c.exited     = reader_exited_;
+    c.abort.store(false);
+    c.done.store(false);
+    if (xTaskCreate(readerTask, "audio_rd", 4096, &c, cfg_.task_priority, nullptr) != pdPASS) {
         ESP_LOGE(TAG, "reader task create failed");
-        goto cleanup;
+        MP3FreeDecoder(dec);
+        return;
     }
     reader_started = true;
+    reader_busy_ = true;
 
-    // Prebuffer so Wi-Fi jitter is absorbed up front, not mid-clip. Clamped to
-    // the buffer size: a full buffer must satisfy the wait or it never ends.
-    while ((int)xStreamBufferBytesAvailable(sbuf_) <
-               std::min(cfg_.prebuffer_bytes, cfg_.stream_buf_size) &&
-           !rctx.done.load()) {
-        vTaskDelay(pdMS_TO_TICKS(10));
+    // Prebuffer so Wi-Fi jitter is absorbed up front, not mid-clip -- but only
+    // as long as prebuffer_ms. Bytes are clamped to the buffer size, or a
+    // larger prebuffer than the buffer would never be satisfied.
+    {
+        const int     target  = std::min(cfg_.prebuffer_bytes, cfg_.stream_buf_size);
+        const int64_t startUs = esp_timer_get_time();
+        while ((int)xStreamBufferBytesAvailable(sbuf_) < target &&
+               !c.done.load() &&
+               (esp_timer_get_time() - startUs) < (int64_t)cfg_.prebuffer_ms * 1000) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
     }
 
     {
@@ -262,7 +292,7 @@ void AudioPlayer::playOne(const PlayRequest& req) {
                 size_t got = xStreamBufferReceive(sbuf_, inbuf + fill,
                                                   (size_t)(kInBufSize - fill), wait);
                 if (got > 0) { starving_ = false; fill += (int)got; continue; }
-                if (rctx.done.load() && xStreamBufferIsEmpty(sbuf_)) eof = true;
+                if (c.done.load() && xStreamBufferIsEmpty(sbuf_)) eof = true;
                 else if (fill >= kMaxFrameBytes) break;  // decode what we have
                 else {
                     // Starved mid-clip: the reader has not kept up. One event
@@ -302,7 +332,14 @@ void AudioPlayer::playOne(const PlayRequest& req) {
                 bytes_no_frame = 0;
                 MP3FrameInfo fi;
                 MP3GetLastFrameInfo(dec, &fi);
-                ensureSampleRate((uint32_t)fi.samprate);
+                // A failed rate change leaves the channel disabled, so every
+                // later write goes nowhere: stop here instead of playing a
+                // silent clip and reporting success.
+                if (!ensureSampleRate((uint32_t)fi.samprate)) {
+                    ESP_LOGE(TAG, "cannot switch to %u Hz, dropping the clip", (unsigned)fi.samprate);
+                    write_errors_.fetch_add(1);
+                    goto cleanup;
+                }
 
                 int frames = (fi.nChans > 0) ? fi.outputSamps / fi.nChans : 0;
                 if (frames > 1152) frames = 1152;
@@ -314,8 +351,29 @@ void AudioPlayer::playOne(const PlayRequest& req) {
                     out[oi++] = (int16_t)s;  // L
                     out[oi++] = (int16_t)s;  // R (duplicate)
                 }
-                size_t written = 0;
-                i2s_channel_write(tx_, out, oi * sizeof(int16_t), &written, portMAX_DELAY);
+                {
+                    // Bounded, and looped: a short write loses samples, and
+                    // portMAX_DELAY here hung the player for good if the
+                    // channel ever wedged.
+                    const uint8_t* src  = (const uint8_t*)out;
+                    const size_t   want = (size_t)oi * sizeof(int16_t);
+                    size_t         sent = 0;
+                    esp_err_t      werr = ESP_OK;
+                    while (sent < want) {
+                        size_t written = 0;
+                        werr = i2s_channel_write(tx_, src + sent, want - sent, &written,
+                                                 pdMS_TO_TICKS(cfg_.i2s_write_timeout_ms));
+                        if (werr != ESP_OK) break;
+                        if (written == 0) { werr = ESP_ERR_TIMEOUT; break; }
+                        sent += written;
+                    }
+                    if (werr != ESP_OK) {
+                        write_errors_.fetch_add(1);
+                        ESP_LOGE(TAG, "i2s write failed (%u/%u sent): %s", (unsigned)sent,
+                                 (unsigned)want, esp_err_to_name(werr));
+                        goto cleanup;
+                    }
+                }
             } else if (err == ERR_MP3_INDATA_UNDERFLOW || err == ERR_MP3_MAINDATA_UNDERFLOW) {
                 if (eof) break;       // genuinely out of data
                 // else loop refills
@@ -330,14 +388,18 @@ void AudioPlayer::playOne(const PlayRequest& req) {
 
 cleanup:
     if (reader_started) {
-        // Join the reader before closing http (it owns the connection until it
-        // exits). Bounded: send blocks <=100 ms per round, read <= http timeout.
-        rctx.abort.store(true);
-        xSemaphoreTake(reader_exited_, portMAX_DELAY);
+        // The reader owns the connection and closes it. Join it, but only for a
+        // moment: one stuck in getaddrinfo cannot be interrupted, so the clip is
+        // abandoned and reader_busy_ keeps the next one from resetting the
+        // buffer under it.
+        c.abort.store(true);
+        if (xSemaphoreTake(reader_exited_, pdMS_TO_TICKS(cfg_.reader_join_ms)) == pdTRUE) {
+            reader_busy_ = false;
+        } else {
+            ESP_LOGW(TAG, "fetch still running after abort; it will finish on its own");
+        }
     }
-    if (dec)   MP3FreeDecoder(dec);
-    esp_http_client_close(http);
-    esp_http_client_cleanup(http);
+    if (dec) MP3FreeDecoder(dec);
     ESP_LOGI(TAG, "play %s: %s (underruns %u, %u ms starved)", ok ? "done" : "aborted", req.url,
              (unsigned)underruns_.load(), (unsigned)starved_ms_.load());
 }

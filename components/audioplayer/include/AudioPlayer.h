@@ -45,7 +45,18 @@ struct AudioPlayerConfig {
     // 32 KB ~= 2 s at 128 kbps; prebuffer trades ~that much start latency for
     // immunity to Wi-Fi stalls shorter than the buffered span.
     int      stream_buf_size     = 32768;
-    int      prebuffer_bytes     = 16384;
+    // The prebuffer wait ends at whichever comes first: this many bytes, or
+    // prebuffer_ms. A chime that starts promptly and stutters beats one that
+    // starts a second and a half late, and on a fast link the bytes win anyway.
+    int      prebuffer_bytes     = 8192;
+    int      prebuffer_ms        = 250;
+    // Bound on a single i2s_channel_write. portMAX_DELAY leaves the player hung
+    // for good if the channel ever wedges.
+    int      i2s_write_timeout_ms = 1000;
+    // How long playOne waits for a fetch it has already aborted. A reader stuck
+    // in getaddrinfo cannot be interrupted, so the clip is abandoned and the
+    // reader cleans up when the resolver finally gives up.
+    int      reader_join_ms      = 200;
 };
 
 class AudioPlayer {
@@ -75,6 +86,11 @@ public:
     // audible gap -- a count with no milliseconds would overstate the damage.
     uint32_t underruns() const { return underruns_.load(); }
     uint32_t starvedMs() const { return starved_ms_.load(); }
+    // Clips dropped because the previous fetch had not finished, and I2S writes
+    // that failed or timed out. Both are audible faults, unlike an underrun
+    // shorter than the DMA ring.
+    uint32_t droppedClips() const { return dropped_.load(); }
+    uint32_t writeErrors() const { return write_errors_.load(); }
 
 private:
     struct PlayRequest {
@@ -83,7 +99,18 @@ private:
         int16_t volume;          // 0..100, or -1 for default
     };
 
-    struct ReaderCtx;
+    // Owned by the player rather than by playOne's stack: a reader that outlives
+    // its clip (stuck in DNS) still points at it.
+    struct ReaderCtx {
+        char                 url[256];
+        char                 post_body[512];
+        int                  body_len   = 0;
+        int                  timeout_ms = 8000;
+        StreamBufferHandle_t sbuf       = nullptr;
+        SemaphoreHandle_t    exited     = nullptr;
+        std::atomic<bool>    abort{false};
+        std::atomic<bool>    done{false};
+    };
 
     static void taskTrampoline(void* arg);
     static void readerTask(void* arg);
@@ -106,6 +133,10 @@ private:
     int16_t*            out_   = nullptr;
     std::atomic<uint32_t> underruns_{0};
     std::atomic<uint32_t> starved_ms_{0};
+    std::atomic<uint32_t> dropped_{0};
+    std::atomic<uint32_t> write_errors_{0};
+    ReaderCtx           rctx_;
+    bool                reader_busy_ = false;
     bool                starving_ = false;  // inside an underrun episode
     std::atomic<int>    default_volume_;
 };
