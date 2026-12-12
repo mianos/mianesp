@@ -54,9 +54,10 @@ struct AudioPlayerConfig {
     int      prebuffer_bytes     = 8192;
     int      prebuffer_ms        = 250;
     // How long a clip may take to produce its first decoded frame. A fetch that
-    // has not started delivering by then is written off -- a chime two seconds
-    // late is worse than none, and the reader may still be in getaddrinfo.
-    int      open_timeout_ms      = 2000;
+    // has not started delivering by then is written off -- a chime that late is
+    // worse than none, and the reader may still be in getaddrinfo. Four seconds
+    // because a POST to a TTS server spends its first second or two generating.
+    int      open_timeout_ms      = 4000;
     // Bound on a single i2s_channel_write. portMAX_DELAY leaves the player hung
     // for good if the channel ever wedges.
     int      i2s_write_timeout_ms = 1000;

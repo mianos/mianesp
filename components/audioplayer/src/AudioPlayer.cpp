@@ -311,15 +311,18 @@ void AudioPlayer::playOne(const PlayRequest& req) {
                 if (got > 0) { starving_ = false; fill += (int)got; continue; }
                 if (c.done.load() && xStreamBufferIsEmpty(sbuf_)) eof = true;
                 else if (fill >= kMaxFrameBytes) break;  // decode what we have
-                else {
-                    // Nothing at all yet and the deadline has passed: the fetch
-                    // is stuck somewhere the player must not wait for.
-                    if (!haveFrame && esp_timer_get_time() > firstFrameDeadlineUs) {
+                else if (!haveFrame) {
+                    // Nothing out yet. That is start-up latency -- a POST to a
+                    // TTS server spends its first second synthesising -- and not
+                    // starvation: nothing is being starved, the clip has simply
+                    // not begun. Only the deadline applies.
+                    if (esp_timer_get_time() > firstFrameDeadlineUs) {
                         ESP_LOGE(TAG, "no audio in %d ms, giving up: %s",
                                  cfg_.open_timeout_ms, req.url);
                         dropped_.fetch_add(1);
                         goto cleanup;
                     }
+                } else {
                     // Starved mid-clip: the reader has not kept up. One event
                     // per episode, and the milliseconds it lasted, because the
                     // I2S ring covers ~160 ms before this becomes a gap.
