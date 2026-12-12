@@ -277,7 +277,10 @@ void AudioPlayer::playOne(const PlayRequest& req) {
         int      fill = 0;                 // valid bytes in inbuf
         uint8_t* read = inbuf;             // current decode pointer within inbuf
         bool     eof  = false;
+        bool     haveFrame = false;        // has any audio come out of this clip yet
         size_t   bytes_no_frame = 0;       // junk guard
+        const int64_t firstFrameDeadlineUs =
+            esp_timer_get_time() + (int64_t)cfg_.open_timeout_ms * 1000;
 
         for (;;) {
             // Compact remaining bytes to the front, then top up from the
@@ -295,6 +298,14 @@ void AudioPlayer::playOne(const PlayRequest& req) {
                 if (c.done.load() && xStreamBufferIsEmpty(sbuf_)) eof = true;
                 else if (fill >= kMaxFrameBytes) break;  // decode what we have
                 else {
+                    // Nothing at all yet and the deadline has passed: the fetch
+                    // is stuck somewhere the player must not wait for.
+                    if (!haveFrame && esp_timer_get_time() > firstFrameDeadlineUs) {
+                        ESP_LOGE(TAG, "no audio in %d ms, giving up: %s",
+                                 cfg_.open_timeout_ms, req.url);
+                        dropped_.fetch_add(1);
+                        goto cleanup;
+                    }
                     // Starved mid-clip: the reader has not kept up. One event
                     // per episode, and the milliseconds it lasted, because the
                     // I2S ring covers ~160 ms before this becomes a gap.
@@ -372,6 +383,15 @@ void AudioPlayer::playOne(const PlayRequest& req) {
                         ESP_LOGE(TAG, "i2s write failed (%u/%u sent): %s", (unsigned)sent,
                                  (unsigned)want, esp_err_to_name(werr));
                         goto cleanup;
+                    }
+                    if (!haveFrame) {
+                        haveFrame = true;
+                        // How late the chime was, which is the number that
+                        // matters for a doorbell and is otherwise invisible.
+                        const int64_t bornUs = firstFrameDeadlineUs -
+                                               (int64_t)cfg_.open_timeout_ms * 1000;
+                        ESP_LOGI(TAG, "first frame %d ms after start",
+                                 (int)((esp_timer_get_time() - bornUs) / 1000));
                     }
                 }
             } else if (err == ERR_MP3_INDATA_UNDERFLOW || err == ERR_MP3_MAINDATA_UNDERFLOW) {

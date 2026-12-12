@@ -50,6 +50,10 @@ struct AudioPlayerConfig {
     // starts a second and a half late, and on a fast link the bytes win anyway.
     int      prebuffer_bytes     = 8192;
     int      prebuffer_ms        = 250;
+    // How long a clip may take to produce its first decoded frame. A fetch that
+    // has not started delivering by then is written off -- a chime two seconds
+    // late is worse than none, and the reader may still be in getaddrinfo.
+    int      open_timeout_ms      = 2000;
     // Bound on a single i2s_channel_write. portMAX_DELAY leaves the player hung
     // for good if the channel ever wedges.
     int      i2s_write_timeout_ms = 1000;
@@ -86,8 +90,8 @@ public:
     // audible gap -- a count with no milliseconds would overstate the damage.
     uint32_t underruns() const { return underruns_.load(); }
     uint32_t starvedMs() const { return starved_ms_.load(); }
-    // Clips dropped because the previous fetch had not finished, and I2S writes
-    // that failed or timed out. Both are audible faults, unlike an underrun
+    // Clips written off -- no first frame within open_timeout_ms, or the previous
+    // fetch still running -- and I2S writes that failed or timed out. Both are audible faults, unlike an underrun
     // shorter than the DMA ring.
     uint32_t droppedClips() const { return dropped_.load(); }
     uint32_t writeErrors() const { return write_errors_.load(); }
