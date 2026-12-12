@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <algorithm>
+#include <cstdlib>
 
 #include "esp_log.h"
 #include "esp_http_client.h"
@@ -28,6 +29,9 @@ AudioPlayer::~AudioPlayer() {
     if (queue_) vQueueDelete(queue_);
     if (sbuf_) vStreamBufferDelete(sbuf_);
     if (reader_exited_) vSemaphoreDelete(reader_exited_);
+    free(inbuf_);
+    free(pcm_);
+    free(out_);
 }
 
 void AudioPlayer::setDefaultVolume(int volume) {
@@ -35,6 +39,19 @@ void AudioPlayer::setDefaultVolume(int volume) {
 }
 
 void AudioPlayer::start() {
+    // Once, not per clip: playOne() runs for every chime and the three buffers
+    // are a fixed size, so there is nothing to gain from freeing them between.
+    inbuf_ = (uint8_t*)malloc(kInBufSize);
+    pcm_   = (short*)malloc(kMaxSamples * sizeof(short));
+    out_   = (int16_t*)malloc(kMaxStereo * sizeof(int16_t));
+    if (!inbuf_ || !pcm_ || !out_) {
+        ESP_LOGE(TAG, "decode buffers: out of memory (%u bytes)", (unsigned)
+                 (kInBufSize + kMaxSamples * sizeof(short) + kMaxStereo * sizeof(int16_t)));
+        free(inbuf_); free(pcm_); free(out_);
+        inbuf_ = nullptr; pcm_ = nullptr; out_ = nullptr;
+        return;
+    }
+
     // --- I2S TX channel ---
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.dma_desc_num  = 8;
@@ -155,6 +172,16 @@ void AudioPlayer::run() {
 }
 
 void AudioPlayer::playOne(const PlayRequest& req) {
+    // Allocated once in start(); a clip no longer churns the heap.
+    uint8_t* inbuf = inbuf_;
+    short*   pcm   = pcm_;
+    int16_t* out   = out_;
+    if (!inbuf || !pcm || !out) {
+        ESP_LOGE(TAG, "player not started: no decode buffers");
+        return;
+    }
+    starving_ = false;
+
     const int vol = (req.volume < 0) ? default_volume_.load() : req.volume;
     const int32_t vol_q15 = (int32_t)vol * 32768 / 100;
     const int body_len = (int)std::strlen(req.post_body);
@@ -173,11 +200,6 @@ void AudioPlayer::playOne(const PlayRequest& req) {
     bool reader_started = false;
     HMP3Decoder dec = nullptr;
     ReaderCtx rctx;
-    // Heap buffers (kept off the task stack).
-    uint8_t*  inbuf = (uint8_t*)malloc(kInBufSize);
-    short*    pcm   = (short*)malloc(kMaxSamples * sizeof(short));
-    int16_t*  out   = (int16_t*)malloc(kMaxStereo * sizeof(int16_t));
-    if (!inbuf || !pcm || !out) { ESP_LOGE(TAG, "oom"); goto cleanup; }
 
     if (body_len > 0) {
         esp_http_client_set_method(http, HTTP_METHOD_POST);
@@ -239,10 +261,20 @@ void AudioPlayer::playOne(const PlayRequest& req) {
                 TickType_t wait = (fill >= kMaxFrameBytes) ? 0 : pdMS_TO_TICKS(50);
                 size_t got = xStreamBufferReceive(sbuf_, inbuf + fill,
                                                   (size_t)(kInBufSize - fill), wait);
-                if (got > 0) { fill += (int)got; continue; }
+                if (got > 0) { starving_ = false; fill += (int)got; continue; }
                 if (rctx.done.load() && xStreamBufferIsEmpty(sbuf_)) eof = true;
                 else if (fill >= kMaxFrameBytes) break;  // decode what we have
-                // else starved mid-clip: keep waiting for the reader
+                else {
+                    // Starved mid-clip: the reader has not kept up. One event
+                    // per episode, and the milliseconds it lasted, because the
+                    // I2S ring covers ~160 ms before this becomes a gap.
+                    if (!starving_) {
+                        starving_ = true;
+                        underruns_.fetch_add(1);
+                        ESP_LOGW(TAG, "decode starved (%d bytes buffered)", fill);
+                    }
+                    starved_ms_.fetch_add(50);
+                }
             }
             if (fill == 0) break;  // nothing left
 
@@ -306,6 +338,6 @@ cleanup:
     if (dec)   MP3FreeDecoder(dec);
     esp_http_client_close(http);
     esp_http_client_cleanup(http);
-    free(inbuf); free(pcm); free(out);
-    ESP_LOGI(TAG, "play %s: %s", ok ? "done" : "aborted", req.url);
+    ESP_LOGI(TAG, "play %s: %s (underruns %u, %u ms starved)", ok ? "done" : "aborted", req.url,
+             (unsigned)underruns_.load(), (unsigned)starved_ms_.load());
 }

@@ -68,6 +68,14 @@ public:
 
     void setDefaultVolume(int volume);  // 0..100
 
+    // Playback health, for a health endpoint. An underrun is one episode of the
+    // decoder finding less than a frame in the jitter buffer while the clip was
+    // still arriving; starvedMs is how long those episodes lasted in total. The
+    // I2S ring holds ~160 ms, so only episodes longer than that become an
+    // audible gap -- a count with no milliseconds would overstate the damage.
+    uint32_t underruns() const { return underruns_.load(); }
+    uint32_t starvedMs() const { return starved_ms_.load(); }
+
 private:
     struct PlayRequest {
         char    url[256];
@@ -90,5 +98,14 @@ private:
     StreamBufferHandle_t sbuf_ = nullptr;
     SemaphoreHandle_t   reader_exited_ = nullptr;
     uint32_t            cur_rate_ = 0;
+    // Decode buffers, allocated once in start(). A clip used to allocate and
+    // free ~13 KB here every time it played, which is heap churn on a device
+    // whose free heap is one of the numbers /healthz reports.
+    uint8_t*            inbuf_ = nullptr;
+    short*              pcm_   = nullptr;
+    int16_t*            out_   = nullptr;
+    std::atomic<uint32_t> underruns_{0};
+    std::atomic<uint32_t> starved_ms_{0};
+    bool                starving_ = false;  // inside an underrun episode
     std::atomic<int>    default_volume_;
 };
