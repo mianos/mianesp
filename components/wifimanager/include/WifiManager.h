@@ -32,6 +32,15 @@ public:
     using RebootHook = void (*)();
     static void setPrepareReboot(RebootHook hook);
 
+    // Called when the setup portal opens and again when it closes, from the task
+    // that did it (never from the Wi-Fi event handler). An application that
+    // listens on port 80 has to give it up for the portal and take it back
+    // afterwards: the two bind the same port, so whichever starts second fails.
+    // A hook registered after the constructor misses a portal that came up with
+    // the boot; check portalActive() once, then rely on this.
+    using PortalHook = void (*)(bool open, void* arg);
+    static void setPortalHook(PortalHook hook, void* arg);
+
     WiFiManager(NvsStorageManager& storageManager,
 				esp_event_handler_t eventHandler=nullptr,
 				void* eventHandlerArg = nullptr,

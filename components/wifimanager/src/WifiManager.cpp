@@ -73,6 +73,8 @@ bool s_saved = false;     // a portal save is waiting for its join to settle
 bool s_closing = false;   // a close is already queued
 char s_saveSsid[33] = {};
 char s_savePass[65] = {};
+WiFiManager::PortalHook s_portalHook = nullptr;
+void* s_portalHookArg = nullptr;
 // The network the portal collected, kept by the component itself. The driver's
 // own copy is written when the station config changes, but a config set while the
 // radio is switched to APSTA at runtime does not reliably reach flash, so the
@@ -85,6 +87,12 @@ constexpr char kPassKey[] = "wifi_pass";
 // router was replaced, whose password changed or which was carried out of range
 // retries forever and can only be recovered over a cable.
 constexpr int kPortalAfterFailures = 20;
+
+// The portal and an application's own server share the one port, so the
+// application is told before the portal binds it and again once it is gone.
+void notifyPortal(bool open) {
+  if (s_portalHook != nullptr) s_portalHook(open, s_portalHookArg);
+}
 
 int hexDigit(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -282,6 +290,11 @@ const char* WiFiManager::portalSsid() { return s_portalSsid; }
 
 bool WiFiManager::portalActive() { return s_portal != nullptr; }
 
+void WiFiManager::setPortalHook(PortalHook hook, void* arg) {
+  s_portalHook = hook;
+  s_portalHookArg = arg;
+}
+
 // AP config for the setup access point, shared by the boot path and the
 // reconnect fallback. The mode must already be AP or APSTA.
 void WiFiManager::configurePortalAp() {
@@ -324,6 +337,10 @@ void WiFiManager::portalFallbackTask(void*) {
 
 void WiFiManager::startPortal() {
   if (s_portal) return;
+  // Before the server is started: an application listening on port 80 has to
+  // close first, or this httpd_start finds the port taken and the portal never
+  // answers -- which on the reconnect fallback is a device with no way back in.
+  notifyPortal(true);
   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
   cfg.lru_purge_enable = true;
   cfg.max_uri_handlers = 6;
@@ -331,6 +348,7 @@ void WiFiManager::startPortal() {
   if (httpd_start(&s_portal, &cfg) != ESP_OK) {
     ESP_LOGW(TAG, "portal: httpd failed, ESP-Touch only");
     s_portal = nullptr;
+    notifyPortal(false);
     return;
   }
   const httpd_uri_t page = {.uri = "/", .method = HTTP_GET, .handler = portalPage, .user_ctx = nullptr};
@@ -356,6 +374,7 @@ void WiFiManager::stopPortal() {
   // Drop the access point and leave the station to the join in progress.
   esp_wifi_set_mode(WIFI_MODE_STA);
   ESP_LOGI(TAG, "portal: closed");
+  notifyPortal(false);
 }
 
 void WiFiManager::joinSavedNetwork() {
