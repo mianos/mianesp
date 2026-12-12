@@ -36,7 +36,10 @@ struct AudioPlayerConfig {
 
     int      default_volume      = 100;    // 0..100, applied when a request omits volume
     int      queue_depth         = 4;      // bounded; overflow -> drop + log
-    uint32_t initial_sample_rate = 24000;  // re-derived per stream from the MP3
+    // Re-derived per stream from the MP3 header. 22050 matches the chime files
+    // (sonar, the clock) so the common case never reconfigures; Kokoro's TTS
+    // comes back at 24000 and does.
+    uint32_t initial_sample_rate = 22050;
     int      task_priority       = 5;      // below Wi-Fi/lwIP
     int      task_stack          = 6144;
     int      http_timeout_ms     = 8000;

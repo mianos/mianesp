@@ -17,6 +17,10 @@ static constexpr int  kMaxStereo    = 2 * 1152;   // duplicated/clamped output
 static constexpr int  kInBufSize    = 4096;       // > 2x max MP3 frame
 static constexpr int  kMaxFrameBytes = 1441;      // largest possible MP3 frame
 static constexpr int  kHttpChunk    = 1024;
+// I2S DMA geometry. 8 x 480 frames is ~160 ms at 24 kHz, and is also how much
+// audio sits between the last write and the speaker.
+static constexpr int  kDmaDesc      = 8;
+static constexpr int  kDmaFrames    = 480;
 
 AudioPlayer::AudioPlayer(const AudioPlayerConfig& cfg)
     : cfg_(cfg), default_volume_(cfg.default_volume) {}
@@ -55,8 +59,8 @@ void AudioPlayer::start() {
 
     // --- I2S TX channel ---
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num  = 8;
-    chan_cfg.dma_frame_num = 480;     // 8x480 frames: ~160 ms at 24 kHz, ~87 ms at 44.1 kHz
+    chan_cfg.dma_desc_num  = kDmaDesc;
+    chan_cfg.dma_frame_num = kDmaFrames;  // 8x480 frames: ~160 ms at 24 kHz, ~87 ms at 44.1 kHz
     chan_cfg.auto_clear    = true;    // zero-fill on underrun (avoid DC buzz)
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_, nullptr));
 
@@ -115,6 +119,16 @@ bool AudioPlayer::enqueue(const std::string& url, const std::string& postBody, i
 
 bool AudioPlayer::ensureSampleRate(uint32_t hz) {
     if (hz == cur_rate_ || hz == 0) return true;
+    // Everything already written to the ring is still going to the speaker, and
+    // i2s_channel_disable() drops it: up to one ring of the previous clip would
+    // be cut off the end. The clips here are not one rate -- the chimes are
+    // 22050 Hz and Kokoro's speech is 24000 -- so this is the seam between a
+    // chime and a "say", and it is audible if the tail is chopped.
+    if (tx_ != nullptr && cur_rate_ != 0) {
+        const uint32_t ringMs =
+            (uint32_t)((uint64_t)kDmaDesc * kDmaFrames * 1000 / cur_rate_);
+        vTaskDelay(pdMS_TO_TICKS(ringMs + 5));
+    }
     i2s_std_clk_config_t clk = I2S_STD_CLK_DEFAULT_CONFIG(hz);
     ESP_ERROR_CHECK(i2s_channel_disable(tx_));
     esp_err_t err = i2s_channel_reconfig_std_clock(tx_, &clk);
