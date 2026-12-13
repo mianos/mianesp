@@ -36,10 +36,11 @@ struct AudioPlayerConfig {
 
     int      default_volume      = 100;    // 0..100, applied when a request omits volume
     int      queue_depth         = 4;      // bounded; overflow -> drop + log
-    // Re-derived per stream from the MP3 header. 22050 matches the chime files
-    // (sonar, the clock) so the common case never reconfigures; Kokoro's TTS
-    // comes back at 24000 and does.
-    uint32_t initial_sample_rate = 22050;
+    // Re-derived per stream from the MP3 header. Everything the doorbell plays
+    // is 24000 now: Kokoro's speech natively, and the chime library resampled
+    // from 44.1 kHz on 2026-12-13. The re-derivation stays for stray files, but
+    // in normal use the channel is configured once and never reconfigures.
+    uint32_t initial_sample_rate = 24000;
     int      task_priority       = 5;      // below Wi-Fi/lwIP
     int      task_stack          = 6144;
     int      http_timeout_ms     = 8000;
