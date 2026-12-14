@@ -59,12 +59,12 @@ Result decodeAll(const std::vector<uint8_t>& bytes) {
 }
 
 void test_single_target() {
-    auto r = decodeAll(makeFrame({{{1000, 2000, 100}}}));   // 1.0 m, 2.0 m, 3.6 km/h
+    auto r = decodeAll(makeFrame({{{1000, 2000, 100}}}));   // 1.0 m, 2.0 m, 100 cm/s
     CHECK(r.targets.size() == 1);
     if (r.targets.size() == 1) {
         CHECK(nearly(r.targets[0].x, 1.0f));
         CHECK(nearly(r.targets[0].y, 2.0f));
-        CHECK(nearly(r.targets[0].speedKmh, 3.6f));
+        CHECK(nearly(r.targets[0].speed, 1.0f));
         CHECK(r.targets[0].reference == 0);
     }
     CHECK(r.frames == 1);
@@ -76,7 +76,7 @@ void test_negative_coords() {
     if (r.targets.size() == 1) {
         CHECK(nearly(r.targets[0].x, -1.5f));
         CHECK(nearly(r.targets[0].y, -0.5f));
-        CHECK(nearly(r.targets[0].speedKmh, -1.8f));
+        CHECK(nearly(r.targets[0].speed, -0.5f));
     }
 }
 

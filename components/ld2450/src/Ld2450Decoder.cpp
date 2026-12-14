@@ -1,10 +1,10 @@
 #include "Ld2450Decoder.h"
 
 namespace {
-// The module reports speed in cm/s; the dashboard and the MQTT payloads have
-// always been in km/h (1 cm/s = 0.036 km/h). Kept, and named here, because the
-// number in the payload should not change under the graphs that read it.
-constexpr float kCmPerSecondToKmh = 0.036f;
+// The module reports speed in cm/s. Everything downstream -- the MQTT payloads,
+// the dashboards, the struct comment -- says m/s (it used to say m/s and mean
+// km/h, a factor of 100), so the conversion happens here and nowhere else.
+constexpr float kCmPerSecondToMetresPerSecond = 0.01f;
 }  // namespace
 
 int16_t Ld2450Decoder::decodeCoordinate(uint8_t lowByte, uint8_t highByte) {
@@ -41,7 +41,7 @@ void Ld2450Decoder::finishFrame(std::vector<Ld2450Target>& out) {
         }
 
         out.push_back(Ld2450Target{x / 1000.0f, y / 1000.0f,
-                                   static_cast<float>(v) * kCmPerSecondToKmh, i});
+                                   static_cast<float>(v) * kCmPerSecondToMetresPerSecond, i});
         lastTargetCount_++;
     }
 }

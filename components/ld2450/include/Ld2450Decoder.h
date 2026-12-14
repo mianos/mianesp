@@ -7,7 +7,7 @@
 struct Ld2450Target {
     float x;          // metres, +right of the radar's centre line
     float y;          // metres, +away from the radar
-    float speedKmh;   // km/h. The module reports cm/s; see kCmPerSecondToKmh
+    float speed;      // m/s, +away from the radar. The module reports cm/s.
     int   reference;  // target slot 0..2
 };
 
