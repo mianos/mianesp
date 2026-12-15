@@ -45,20 +45,20 @@ subdirectory of this repo, so use a git dependency with a `path:` and pin to
 ```yaml
 dependencies:
   jsonwrapper:
-    git: git@github.com:mianos/mianesp.git
+    git: https://github.com/mianos/mianesp.git
     path: components/jsonwrapper
     version: main
   wifimanager:
-    git: git@github.com:mianos/mianesp.git
+    git: https://github.com/mianos/mianesp.git
     path: components/wifimanager
     version: main
   webserver:
-    git: git@github.com:mianos/mianesp.git
+    git: https://github.com/mianos/mianesp.git
     path: components/webserver
     version: main
   # Only for firmware that manages WiFi: adds /reset and /set_hostname.
   wifiwebserver:
-    git: git@github.com:mianos/mianesp.git
+    git: https://github.com/mianos/mianesp.git
     path: components/wifiwebserver
     version: main
 
@@ -69,8 +69,8 @@ dependencies:
   espressif/mqtt: "*"
 ```
 
-> The git URL is SSH (`git@github.com:...`), so the build host (and CI) needs an
-> SSH key with read access to the `mianos` repos.
+> The git URLs are public HTTPS (`https://github.com/mianos/...`), so a clean
+> clone and CI need no SSH deploy key.
 
 ### ESP-IDF v6 notes
 

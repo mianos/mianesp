@@ -5,10 +5,10 @@ dependencies:
   espressif/mqtt: "*"
   espressif/cjson: "*"
   jsonwrapper:
-    git: git@github.com:mianos/mianesp.git
+    git: https://github.com/mianos/mianesp.git
     path: components/jsonwrapper
     version: main
   nvsstoragemanager:
-    git: git@github.com:mianos/mianesp.git
+    git: https://github.com/mianos/mianesp.git
     path: components/nvsstoragemanager
     version: main
