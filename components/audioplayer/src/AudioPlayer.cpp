@@ -249,6 +249,7 @@ void AudioPlayer::playOne(const PlayRequest& req) {
 
     bool ok = false;
     bool reader_started = false;
+    uint32_t samplesOut = 0;   // stereo frames handed to I2S for this clip
     HMP3Decoder dec = MP3InitDecoder();
     if (!dec) { ESP_LOGE(TAG, "MP3InitDecoder failed"); return; }
 
@@ -401,14 +402,16 @@ void AudioPlayer::playOne(const PlayRequest& req) {
                                  (unsigned)want, esp_err_to_name(werr));
                         goto cleanup;
                     }
+                    samplesOut += (uint32_t)frames;
                     if (!haveFrame) {
                         haveFrame = true;
                         // How late the chime was, which is the number that
                         // matters for a doorbell and is otherwise invisible.
                         const int64_t bornUs = firstFrameDeadlineUs -
                                                (int64_t)cfg_.open_timeout_ms * 1000;
-                        ESP_LOGI(TAG, "first frame %d ms after start",
-                                 (int)((esp_timer_get_time() - bornUs) / 1000));
+                        const uint32_t firstMs = (uint32_t)((esp_timer_get_time() - bornUs) / 1000);
+                        first_frame_ms_.store(firstMs);
+                        ESP_LOGI(TAG, "first frame %d ms after start", (int)firstMs);
                     }
                 }
             } else if (err == ERR_MP3_INDATA_UNDERFLOW || err == ERR_MP3_MAINDATA_UNDERFLOW) {
@@ -437,6 +440,9 @@ cleanup:
         }
     }
     if (dec) MP3FreeDecoder(dec);
-    ESP_LOGI(TAG, "play %s: %s (underruns %u, %u ms starved)", ok ? "done" : "aborted", req.url,
-             (unsigned)underruns_.load(), (unsigned)starved_ms_.load());
+    if (cur_rate_ != 0) last_clip_ms_.store((uint32_t)((uint64_t)samplesOut * 1000 / cur_rate_));
+    ESP_LOGI(TAG, "play %s: %s (%u ms, first frame %u ms, underruns %u, %u ms starved)",
+             ok ? "done" : "aborted", req.url, (unsigned)last_clip_ms_.load(),
+             (unsigned)first_frame_ms_.load(), (unsigned)underruns_.load(),
+             (unsigned)starved_ms_.load());
 }

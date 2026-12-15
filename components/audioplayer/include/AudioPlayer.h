@@ -102,6 +102,11 @@ public:
     // shorter than the DMA ring.
     uint32_t droppedClips() const { return dropped_.load(); }
     uint32_t writeErrors() const { return write_errors_.load(); }
+    // What the last clip actually was, so "it sounds like the start is missing"
+    // can be answered with numbers: how much audio went to I2S, and how long the
+    // first frame took to get there.
+    uint32_t lastClipMs() const { return last_clip_ms_.load(); }
+    uint32_t firstFrameMs() const { return first_frame_ms_.load(); }
 
 private:
     struct PlayRequest {
@@ -146,6 +151,8 @@ private:
     std::atomic<uint32_t> starved_ms_{0};
     std::atomic<uint32_t> dropped_{0};
     std::atomic<uint32_t> write_errors_{0};
+    std::atomic<uint32_t> last_clip_ms_{0};
+    std::atomic<uint32_t> first_frame_ms_{0};
     ReaderCtx           rctx_;
     bool                reader_busy_ = false;
     bool                starving_ = false;  // inside an underrun episode
