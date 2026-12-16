@@ -31,6 +31,12 @@ public:
         return jsonObj_.release();
     }
 
+    // Read-only access for callers that need to walk arrays (e.g. a queue of
+    // chimes). The object stays owned by this wrapper.
+    const cJSON* Raw() const noexcept {
+        return jsonObj_.get();
+    }
+
     void AddTime(bool local=true, const std::string &field="time") {
         time_t now = time(nullptr);
         struct tm timeinfo;
