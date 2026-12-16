@@ -141,7 +141,14 @@ esp_err_t portalScan(httpd_req_t* req) {
   static char out[1600];
   static wifi_ap_record_t recs[16];
   size_t o = 0;
-  o += snprintf(out + o, sizeof out - o, "[");
+  // snprintf returns the length it would have written, not what fitted:
+  // clamp it before adding it to the offset or the next size underflows.
+  auto append = [&](const char* fmt, auto&&... args) {
+    if (o >= sizeof out) return;
+    const int n = snprintf(out + o, sizeof out - o, fmt, args...);
+    if (n > 0) o += std::min(static_cast<size_t>(n), sizeof out - o - 1);
+  };
+  append("[");
   uint16_t n = 0;
   if (esp_wifi_scan_start(&sc, true) == ESP_OK && esp_wifi_scan_get_ap_num(&n) == ESP_OK) {
     if (n > 16) n = 16;
@@ -156,12 +163,11 @@ esp_err_t portalScan(httpd_req_t* req) {
         }
         name[k] = 0;
         if (k == 0) continue;
-        o += snprintf(out + o, sizeof out - o, "%s{\"s\":\"%s\",\"r\":%d}", o > 1 ? "," : "", name,
-                      recs[i].rssi);
+        append("%s{\"s\":\"%s\",\"r\":%d}", o > 1 ? "," : "", name, recs[i].rssi);
       }
     }
   }
-  snprintf(out + o, sizeof out - o, "]");
+  append("]");
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
 }
@@ -304,8 +310,9 @@ void WiFiManager::configurePortalAp() {
   }
   wifi_config_t ap = {};
   const char* name = portalName();
-  memcpy(ap.ap.ssid, name, strlen(name));
-  ap.ap.ssid_len = strlen(name);
+  const size_t apNameLen = std::min(strlen(name), sizeof ap.ap.ssid);
+  memcpy(ap.ap.ssid, name, apNameLen);
+  ap.ap.ssid_len = static_cast<uint8_t>(apNameLen);
   ap.ap.channel = 6;
   ap.ap.max_connection = 4;
   ap.ap.authmode = WIFI_AUTH_OPEN;
@@ -383,8 +390,10 @@ void WiFiManager::joinSavedNetwork() {
   // up; closing it also frees port 80 for the application.
   stopPortal();
   wifi_config_t sta = {};
-  memcpy(sta.sta.ssid, s_saveSsid, strnlen(s_saveSsid, sizeof s_saveSsid));
-  memcpy(sta.sta.password, s_savePass, strnlen(s_savePass, sizeof s_savePass));
+  memcpy(sta.sta.ssid, s_saveSsid,
+         std::min(strnlen(s_saveSsid, sizeof s_saveSsid), sizeof sta.sta.ssid - 1));
+  memcpy(sta.sta.password, s_savePass,
+         std::min(strnlen(s_savePass, sizeof s_savePass), sizeof sta.sta.password - 1));
   // A zeroed config asks for no protection threshold and no protected management
   // frames. An access point running WPA2/WPA3 mixed then completes association
   // and drops the four-way handshake, which reads as a wrong password on a
@@ -483,8 +492,10 @@ WiFiManager::WiFiManager(NvsStorageManager& storageManager,
     // panel rather than a diagnostic.
     if (haveOwn) {
         wifi_config_t own = {};
-        memcpy(own.sta.ssid, storedSsid.data(), std::min(storedSsid.size(), sizeof own.sta.ssid));
-        memcpy(own.sta.password, storedPass.data(), std::min(storedPass.size(), sizeof own.sta.password));
+        memcpy(own.sta.ssid, storedSsid.data(),
+               std::min(storedSsid.size(), sizeof own.sta.ssid - 1));
+        memcpy(own.sta.password, storedPass.data(),
+               std::min(storedPass.size(), sizeof own.sta.password - 1));
         own.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
         own.sta.pmf_cfg.capable = true;
         const esp_err_t applied = esp_wifi_set_config(WIFI_IF_STA, &own);
@@ -551,7 +562,7 @@ void WiFiManager::localEventHandler(void* arg, esp_event_base_t event_base, int3
                      s_apPortal ? "Portal device: ESP-Touch left off" : "Already provisioned");
             wifi_config_t stored = {};
             if (esp_wifi_get_config(WIFI_IF_STA, &stored) == ESP_OK) {
-                ESP_LOGI(TAG, "stored network: \"%s\"", reinterpret_cast<char*>(stored.sta.ssid));
+                ESP_LOGI(TAG, "stored network: \"%.32s\"", reinterpret_cast<char*>(stored.sta.ssid));
             }
 
             // Use instance to access loadHostname
@@ -597,8 +608,7 @@ void WiFiManager::localEventHandler(void* arg, esp_event_base_t event_base, int3
         memcpy(wifi_config.sta.ssid, evt->ssid, sizeof(wifi_config.sta.ssid));
         memcpy(wifi_config.sta.password, evt->password, sizeof(wifi_config.sta.password));
 
-        ESP_LOGI(TAG, "SSID: %s", (char*)wifi_config.sta.ssid);
-        ESP_LOGI(TAG, "Password: %s", (char*)wifi_config.sta.password);
+        ESP_LOGI(TAG, "SSID: %.32s", (char*)wifi_config.sta.ssid);
 
 #ifdef CONFIG_SET_MAC_ADDRESS_OF_TARGET_AP
         wifi_config.sta.bssid_set = evt->bssid_set;
