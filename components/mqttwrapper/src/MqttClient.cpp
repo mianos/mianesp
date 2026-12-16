@@ -136,14 +136,14 @@ void MqttClient::publisherLoop() {
             batch.swap(messageQueue);
         }
         for (const auto& msg : batch) {
-            // enqueue() only copies into the esp-mqtt outbox; the MQTT task
-            // does the socket write, so a stalled broker cannot block a caller.
-            // The outbox is also still usable once the connection has dropped,
-            // which is why the rest of the batch is not put back on failure.
-            const int r = esp_mqtt_client_enqueue(client, msg.topic.c_str(), msg.data.c_str(), 0,
-                                                  msg.qos, 0, true);
+            // The caller only queued this message; the publisher task can
+            // afford the blocking publish call. enqueue() left QoS0 messages
+            // in the outbox at one message per MQTT task loop, which could not
+            // keep up with the radar's presence/tracking rate.
+            const int r = esp_mqtt_client_publish(client, msg.topic.c_str(),
+                                                  msg.data.c_str(), 0, msg.qos, 0);
             if (r < 0) {
-                ESP_LOGW(TAG, "publish %s: outbox refused the message", msg.topic.c_str());
+                ESP_LOGW(TAG, "publish %s: broker refused the message", msg.topic.c_str());
             }
         }
     }

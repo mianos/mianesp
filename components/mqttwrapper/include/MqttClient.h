@@ -62,7 +62,9 @@ private:
     // oldest beyond that, so a reconnect can't dump a large backlog of stale
     // telemetry. Small on purpose.
     static constexpr size_t kMaxQueued = 32;
-    static constexpr uint32_t kPublisherStack = 3072;
+    // The MQTT publish path uses roughly 2.5 KiB of stack; 3 KiB left no
+    // margin and the C3 stack guard fired under load.
+    static constexpr uint32_t kPublisherStack = 6144;
     static constexpr UBaseType_t kPublisherPrio = 2;
 
     std::atomic<bool> connected_{false};
