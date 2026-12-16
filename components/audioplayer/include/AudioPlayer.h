@@ -49,11 +49,12 @@ struct AudioPlayerConfig {
     // 32 KB ~= 2 s at 128 kbps; prebuffer trades ~that much start latency for
     // immunity to Wi-Fi stalls shorter than the buffered span.
     int      stream_buf_size     = 32768;
-    // The prebuffer wait ends at whichever comes first: this many bytes, or
-    // prebuffer_ms. A chime that starts promptly and stutters beats one that
-    // starts a second and a half late, and on a fast link the bytes win anyway.
-    int      prebuffer_bytes     = 8192;
-    int      prebuffer_ms        = 250;
+    // Playback waits for this much compressed audio (or the whole clip if it
+    // fits) before starting, so a bursty fetch does not become an underrun.
+    // The prebuffer_ms limit starts at the first byte, not at the request: a
+    // TTS server can spend a second generating before sending anything.
+    int      prebuffer_bytes     = 24576;
+    int      prebuffer_ms        = 1000;
     // How long a clip may take to produce its first decoded frame. A fetch that
     // has not started delivering by then is written off -- a chime that late is
     // worse than none, and the reader may still be in getaddrinfo.

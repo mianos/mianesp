@@ -275,15 +275,26 @@ void AudioPlayer::playOne(const PlayRequest& req) {
     reader_started = true;
     reader_busy_ = true;
 
-    // Prebuffer so Wi-Fi jitter is absorbed up front, not mid-clip -- but only
-    // as long as prebuffer_ms. Bytes are clamped to the buffer size, or a
-    // larger prebuffer than the buffer would never be satisfied.
+    // Prebuffer so Wi-Fi jitter is absorbed up front, not mid-clip. Time spent
+    // before the first byte (a POST to a TTS server, a cold DNS lookup) is not
+    // prebuffer time; start the allowance when the first data arrives. The
+    // wait also ends at the first-frame deadline, so a dead fetch still gives
+    // up after open_timeout_ms.
+    const int64_t firstFrameDeadlineUs =
+        esp_timer_get_time() + (int64_t)cfg_.open_timeout_ms * 1000;
     {
-        const int     target  = std::min(cfg_.prebuffer_bytes, cfg_.stream_buf_size);
-        const int64_t startUs = esp_timer_get_time();
-        while ((int)xStreamBufferBytesAvailable(sbuf_) < target &&
-               !c.done.load() &&
-               (esp_timer_get_time() - startUs) < (int64_t)cfg_.prebuffer_ms * 1000) {
+        const int target  = std::min(cfg_.prebuffer_bytes, cfg_.stream_buf_size);
+        int64_t   firstByteUs = 0;
+        for (;;) {
+            const int have = (int)xStreamBufferBytesAvailable(sbuf_);
+            if (have >= target || c.done.load()) break;
+            const int64_t nowUs = esp_timer_get_time();
+            if (have > 0 && firstByteUs == 0) firstByteUs = nowUs;
+            if ((firstByteUs != 0 &&
+                 nowUs - firstByteUs >= (int64_t)cfg_.prebuffer_ms * 1000) ||
+                nowUs >= firstFrameDeadlineUs) {
+                break;
+            }
             vTaskDelay(pdMS_TO_TICKS(5));
         }
     }
@@ -294,8 +305,6 @@ void AudioPlayer::playOne(const PlayRequest& req) {
         bool     eof  = false;
         bool     haveFrame = false;        // has any audio come out of this clip yet
         size_t   bytes_no_frame = 0;       // junk guard
-        const int64_t firstFrameDeadlineUs =
-            esp_timer_get_time() + (int64_t)cfg_.open_timeout_ms * 1000;
 
         for (;;) {
             // Compact remaining bytes to the front, then top up from the
