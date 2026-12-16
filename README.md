@@ -21,7 +21,7 @@ directly from this repo via the ESP-IDF component manager.
 | [`webserver`](components/webserver) | `WebServer.h` | HTTP server base class: async workers, `/healthz`, JSON + body/caller helpers. No WiFi, no network stack assumptions | `esp_http_server`, `esp_timer`, `lwip`, `jsonwrapper` |
 | [`wifiwebserver`](components/wifiwebserver) | `WifiWebServer.h` | `WebServer` plus the WiFi management endpoints (`/reset`, `/set_hostname`) | `webserver`, `wifimanager`, `jsonwrapper` |
 | [`httpclient`](components/httpclient) | `HttpClient.h` | Move-only wrapper over the ESP-IDF HTTP client for simple GET/POST | `esp_http_client` |
-| [`mqttwrapper`](components/mqttwrapper) | `MqttClient.h` | MQTT client with regex topic-routing, offline queueing and auto-resubscribe | `espressif/mqtt`, `espressif/cjson`, `nvsstoragemanager`, `jsonwrapper` |
+| [`mqttwrapper`](components/mqttwrapper) | `MqttClient.h` | MQTT client with non-blocking publish, regex topic-routing, a bounded offline queue and auto-resubscribe | `espressif/mqtt`, `espressif/cjson`, `nvsstoragemanager`, `jsonwrapper` |
 | [`audioplayer`](components/audioplayer) | `AudioPlayer.h` | Streaming MP3-over-HTTP player (GET or JSON POST, e.g. TTS): queue + dedicated task, jitter-buffered, Helix decode to I2S | `esp_driver_i2s`, `esp_http_client`, `chmorgan/esp-libhelix-mp3` |
 | [`settingsbase`](components/settingsbase) | `SettingsBase.h` | NVS-backed app settings base: subclass declares members, registers fields, gets load/save/reset/log + per-field change callbacks (header-only) | `jsonwrapper`, `nvsstoragemanager` |
 | [`otawrapper`](components/otawrapper) | `Ota.h` | Background HTTPS OTA with progress callbacks and auto-restart | `esp_https_ota`, `esp_system` |
