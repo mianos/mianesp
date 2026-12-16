@@ -157,6 +157,29 @@ void AudioPlayer::taskTrampoline(void* arg) {
 void AudioPlayer::readerTask(void* arg) {
     auto* c = static_cast<ReaderCtx*>(arg);
 
+    if (c->flash_read != nullptr && std::strncmp(c->url, "bell:", 5) == 0) {
+        uint8_t  chunk[kHttpChunk];
+        uint32_t off = 0;
+        while (!c->abort.load()) {
+            const int n = c->flash_read(c->flash_ctx, c->url + 5, off, chunk, sizeof chunk);
+            if (n < 0) {
+                ESP_LOGE(TAG, "flash read failed: %s", c->url);
+                break;
+            }
+            if (n == 0) break;
+            int sent = 0;
+            while (sent < n && !c->abort.load()) {
+                sent += (int)xStreamBufferSend(c->sbuf, chunk + sent, (size_t)(n - sent),
+                                               pdMS_TO_TICKS(100));
+            }
+            off += (uint32_t)n;
+        }
+        c->done.store(true);
+        xSemaphoreGive(c->exited);
+        vTaskDelete(nullptr);
+        return;
+    }
+
     esp_http_client_config_t hcfg = {};
     hcfg.url         = c->url;
     hcfg.timeout_ms  = c->timeout_ms;
@@ -265,6 +288,8 @@ void AudioPlayer::playOne(const PlayRequest& req) {
     c.timeout_ms = cfg_.http_timeout_ms;
     c.sbuf       = sbuf_;
     c.exited     = reader_exited_;
+    c.flash_read = cfg_.flash_read;
+    c.flash_ctx  = cfg_.flash_ctx;
     c.abort.store(false);
     c.done.store(false);
     if (xTaskCreate(readerTask, "audio_rd", 4096, &c, cfg_.task_priority, nullptr) != pdPASS) {

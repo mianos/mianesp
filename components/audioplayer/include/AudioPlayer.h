@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <cstdint>
 #include <atomic>
 
 #include "freertos/FreeRTOS.h"
@@ -69,6 +70,14 @@ struct AudioPlayerConfig {
     // in getaddrinfo cannot be interrupted, so the clip is abandoned and the
     // reader cleans up when the resolver finally gives up.
     int      reader_join_ms      = 200;
+    // Optional local clip source. When set, a URL starting with "bell:" is
+    // served by this callback instead of HTTP; name is the text after the
+    // colon. The callback returns bytes read, 0 at EOF, or -1 on error. It is
+    // called from the short-lived reader task, never from the audio task.
+    using FlashRead = int (*)(void* ctx, const char* name, uint32_t offset,
+                              uint8_t* out, uint32_t maxLen);
+    FlashRead flash_read = nullptr;
+    void*     flash_ctx  = nullptr;
 };
 
 class AudioPlayer {
@@ -127,6 +136,8 @@ private:
         SemaphoreHandle_t    exited     = nullptr;
         std::atomic<bool>    abort{false};
         std::atomic<bool>    done{false};
+        int  (*flash_read)(void*, const char*, uint32_t, uint8_t*, uint32_t) = nullptr;
+        void* flash_ctx = nullptr;
     };
 
     static void taskTrampoline(void* arg);
